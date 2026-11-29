@@ -1,5 +1,7 @@
 # magma-ray-query-shim
 
+**[Live Interactive WebGPU Ray Tracing Showcase (Crytek Sponza 262k + Falcor SVGF + TAA) →](https://vibegameengine.github.io/magma-ray-query-shim/)**
+
 Write **WebGPU hardware ray tracing** games once using inline ray queries (`enable magma_ray_query;`):
 
 | Runtime | Mode | Overhead |
