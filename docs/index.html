@@ -3,215 +3,284 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>magma-ray-query-shim — Real-Time WebGPU Ray Tracing Showcase</title>
+  <title>magma-ray-query-shim — WebGPU Hardware Ray Tracing SDK</title>
   <link rel="stylesheet" href="assets/styles.css">
 </head>
 <body>
-  <header class="hero">
-    <div class="container">
-      <div class="badge-row">
-        <span class="pill">magma-ray-query-shim v0.1.0</span>
-        <span id="backend-pill" class="pill"><span class="dot"></span> Detecting WebGPU backend…</span>
+  <!-- Sticky Top Navigation -->
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="#">
+        <span class="brand-mark">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        </span>
+        <span>magma-ray-query-shim</span>
+        <span class="brand-ver">v0.1.0</span>
+      </a>
+
+      <div class="nav-links">
+        <a href="#live">Live Preview</a>
+        <a href="#demos">Demos</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="denoiser-research.html">Neural Denoisers</a>
       </div>
-      <h1>Real-Time <span class="grad">WebGPU Path Tracing</span>.<br>One WGSL Shader. Any Browser.</h1>
-      <p class="lead">
-        Drop-in developer SDK polyfill for inline WebGPU ray queries (<code>enable magma_ray_query;</code>).
-        Runs with zero overhead on native <strong>DXR 1.1 hardware ray tracing</strong> in Magma / Bedrock / MegaBrowser,
-        and automatically falls back to a <strong>2-level 8-bin SAH BVH compute shader</strong> in Chrome, Edge, Firefox &amp; Safari.
+
+      <div class="nav-actions">
+        <a class="btn sm" href="https://www.npmjs.com/package/magma-ray-query-shim" target="_blank" rel="noopener">npm</a>
+        <a class="btn sm" href="https://github.com/magma-engine/magma-ray-query-shim" target="_blank" rel="noopener">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.16-.02-2.1-3.2.69-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.68 1.25 3.34.95.1-.74.4-1.25.73-1.53-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.79-.01 3.17 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          GitHub
+        </a>
+        <a class="btn sm primary demo-link" data-base="demos/sponza.html" href="demos/sponza.html">Launch Sponza</a>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Hero Section -->
+  <header class="hero" id="live">
+    <div class="container">
+      <div class="hero-badges">
+        <span id="backend-pill" class="pill"><span class="dot"></span> Detecting WebGPU…</span>
+        <span class="pill">WGSL <code>enable magma_ray_query;</code></span>
+        <span class="pill">MIT License</span>
+      </div>
+
+      <h1>Hardware Ray Tracing<br>for the Open Web.</h1>
+      <p class="hero-sub">
+        Write inline WebGPU ray queries once. Run with <strong>zero overhead on native DXR 1.1</strong> in Magma / MegaBrowser,
+        and automatically fall back to a <strong>2-level 8-bin SAH BVH compute shader</strong> in Chrome, Edge, Firefox &amp; Safari.
       </p>
 
-      <div class="controls-bar">
-        <label class="toggle-label" title="Append ?software=1 to all demos to force the software BVH fallback">
+      <div class="hero-cta">
+        <a class="btn lg primary demo-link" data-base="demos/sponza.html" href="demos/sponza.html">Launch Crytek Sponza →</a>
+        <div class="cli-box">
+          <span class="prompt">$</span>
+          <span>npm i magma-ray-query-shim</span>
+          <button class="cli-copy" id="copy-cli" type="button">Copy</button>
+        </div>
+        <a class="btn lg" href="https://github.com/magma-engine/magma-ray-query-shim" target="_blank" rel="noopener">View on GitHub</a>
+      </div>
+
+      <div class="hero-meta">
+        <label class="toggle-label" title="Append ?software=1 to all demos to force software BVH mode">
           <input type="checkbox" id="force-sw">
           Force Software BVH (<code>forceSoftware: true</code>)
         </label>
-        <span id="adapter-info" style="font-size:13px;color:var(--muted);margin-left:auto"></span>
-        <a class="btn primary demo-link" data-base="demos/sponza.html" href="demos/sponza.html">Open Sponza Fullscreen →</a>
+        <span id="adapter-info">WebGPU Adapter: probing…</span>
       </div>
 
-      <div class="live-stage">
-        <div class="live-stage-bar">
-          <div>
-            <strong>Live Interactive Preview:</strong> Sponza Atrium · Multi-Bounce Global Illumination + Edge-Stopping À-Trous Denoiser
+      <!-- Studio Interactive Live Viewport -->
+      <div class="studio-frame">
+        <div class="studio-bar">
+          <div class="studio-dots"><i></i><i></i><i></i></div>
+          <div class="studio-tabs" id="hero-tabs">
+            <button class="studio-tab active" data-demo="demos/sponza.html" type="button">Crytek Sponza (262k)</button>
+            <button class="studio-tab" data-demo="demos/cornell.html" type="button">Cornell Box</button>
+            <button class="studio-tab" data-demo="demos/arena.html" type="button">Dynamic RT Arena</button>
+            <button class="studio-tab" data-demo="demos/glass-ao.html" type="button">Glass &amp; RT AO</button>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <a class="btn sm demo-link" data-base="demos/sponza.html" href="demos/sponza.html">Fullscreen ↗</a>
-          </div>
+          <a class="btn sm" id="hero-open-full" href="demos/sponza.html">Fullscreen ↗</a>
         </div>
-        <iframe id="hero-frame" src="demos/sponza.html" title="Live Sponza Atrium WebGPU Path Tracer"></iframe>
+        <iframe id="hero-frame" src="demos/sponza.html" title="Live WebGPU Ray Tracing Preview"></iframe>
       </div>
     </div>
   </header>
 
-  <main class="container">
-    <section>
-      <h2>Interactive WebGPU Ray Tracing Demos</h2>
-      <div class="grid-4">
-        <article class="card">
-          <div class="card-thumb">
-            <img src="assets/previews/sponza.jpg" alt="Crytek Sponza WebGPU Path Tracing Preview" loading="lazy">
-            <span>Flagship Scene</span>
-            <span>262k tris • GI • SVGF</span>
+  <main>
+    <!-- Key Metrics -->
+    <section style="padding:48px 0">
+      <div class="container">
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-val">262,267</div>
+            <div class="metric-lbl">Real Crytek Sponza triangles traced live in WebGPU</div>
           </div>
-          <h3>Crytek Sponza (Real glTF)</h3>
-          <p>
-            Authentic 262,267-triangle Khronos Crytek Sponza with 25 PBR textures, multi-bounce Global Illumination,
-            temporal accumulation &amp; demodulated À-Trous SVGF denoiser.
-          </p>
-          <div class="tags">
-            <span class="tag">262k glTF</span>
-            <span class="tag">Demodulated SVGF</span>
-            <span class="tag">Multi-Bounce GI</span>
+          <div class="metric">
+            <div class="metric-val">0 ms</div>
+            <div class="metric-lbl">JS wrapper overhead on native Magma DXR 1.1</div>
           </div>
-          <div>
-            <a class="btn primary demo-link" data-base="demos/sponza.html" href="demos/sponza.html">Launch Sponza →</a>
+          <div class="metric">
+            <div class="metric-val">8-bin SAH</div>
+            <div class="metric-lbl">2-level BLAS/TLAS BVH fallback for standard browsers</div>
           </div>
-        </article>
-
-        <article class="card">
-          <div class="card-thumb">
-            <img src="assets/previews/cornell.jpg" alt="Ray-Traced Cornell Box Preview" loading="lazy">
-            <span>Scene 2</span>
-            <span>Soft Shadows • Mirrors</span>
-          </div>
-          <h3>Ray-Traced Cornell Box</h3>
-          <p>
-            Classic Cornell Box with jittered area-light soft shadows, multi-bounce mirror &amp; glossy reflections,
-            smooth barycentric normals, and real-time material presets.
-          </p>
-          <div class="tags">
-            <span class="tag">Soft Shadows</span>
-            <span class="tag">Glossy Refl</span>
-          </div>
-          <div>
-            <a class="btn demo-link" data-base="demos/cornell.html" href="demos/cornell.html">Open Cornell Box →</a>
-          </div>
-        </article>
-
-        <article class="card">
-          <div class="card-thumb">
-            <img src="assets/previews/arena.jpg" alt="Dynamic RT Arena Preview" loading="lazy">
-            <span>Scene 3</span>
-            <span>Dynamic TLAS • 20 Inst</span>
-          </div>
-          <h3>Dynamic RT Arena</h3>
-          <p>
-            Animated BLAS/TLAS scene rebuilt every frame with up to 20 instanced meshes,
-            <code>instance_custom_data</code> materials, Fresnel reflections, and orbiting light.
-          </p>
-          <div class="tags">
-            <span class="tag">Dynamic TLAS</span>
-            <span class="tag">Fresnel</span>
-          </div>
-          <div>
-            <a class="btn demo-link" data-base="demos/arena.html" href="demos/arena.html">Open RT Arena →</a>
-          </div>
-        </article>
-
-        <article class="card">
-          <div class="card-thumb">
-            <img src="assets/previews/glass-ao.jpg" alt="Glass Dielectrics and RT AO Preview" loading="lazy">
-            <span>Scene 4</span>
-            <span>Refraction • RT AO</span>
-          </div>
-          <h3>Glass Dielectrics &amp; RT AO</h3>
-          <p>
-            Smooth normals via <code>barycentrics</code>, Snell refraction &amp; TIR via <code>front_face</code>,
-            <code>object_to_world</code> transforms, stratified hemisphere AO, and debug views.
-          </p>
-          <div class="tags">
-            <span class="tag">barycentrics</span>
-            <span class="tag">front_face</span>
-            <span class="tag">RT AO</span>
-          </div>
-          <div>
-            <a class="btn demo-link" data-base="demos/glass-ao.html" href="demos/glass-ao.html">Open Glass &amp; AO →</a>
-          </div>
-        </article>
-      </div>
-    </section>
-
-    <section>
-      <h2>Backend Architecture &amp; Denoiser Research</h2>
-      <div class="grid-2">
-        <div>
-          <table>
-            <thead>
-              <tr><th>Runtime</th><th>Mode</th><th>Execution</th></tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Magma / Bedrock / MegaBrowser</strong> (<code>magma_rt.dll</code>)</td>
-                <td><code>"hardware"</code></td>
-                <td>Zero-overhead pass-through to native DXR 1.1 ray queries.</td>
-              </tr>
-              <tr>
-                <td><strong>Chrome / Edge / Firefox / Safari</strong></td>
-                <td><code>"software-bvh"</code></td>
-                <td>2-level 8-bin SAH BVH builder + WGSL compute transpiler.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div class="card" style="justify-content:center">
-          <h3>Real-Time Denoiser Benchmark (20 GitHub Repos, 2023–2026)</h3>
-          <p>
-            We surveyed 20 recent open-source denoisers (NRD/REBLUR, SVGF, A-SVGF, ReSTIR GI/PT, OIDN-WebGPU, neural denoisers).
-            For WebGPU/WGSL real-time ray tracing, a pure-WGSL <strong>SVGF / À-Trous edge-stopping spatiotemporal filter</strong>
-            delivers the best quality-to-speed ratio (~1–3 ms) across both DXR 1.1 and software BVH — implemented live in Sponza above.
-          </p>
-          <div>
-            <a class="btn sm" href="denoiser-research.html">Read 20-Repo Denoiser Report →</a>
+          <div class="metric">
+            <div class="metric-val">1 Shader</div>
+            <div class="metric-lbl">Identical WGSL &amp; WebGPU API across hardware &amp; software</div>
           </div>
         </div>
       </div>
     </section>
 
-    <section>
-      <h2>Quick Start &amp; WGSL Reference</h2>
-      <div class="grid-2">
-        <div>
-          <h3>1. Install &amp; Initialize</h3>
-<pre><code>npm install magma-ray-query-shim</code></pre>
-          <div style="height:12px"></div>
-<pre><code>import { installMagmaRayQueryShim, RAY_QUERY_FEATURE_NAME } from "magma-ray-query-shim";
+    <!-- Interactive Demos Grid -->
+    <section id="demos">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-kicker">Interactive Showcase</div>
+          <h2>Four real-time ray tracing scenes.</h2>
+          <p class="sec-desc">Every demo runs live in your browser using the exact same <code>enable magma_ray_query;</code> WGSL shader on both hardware DXR 1.1 and software BVH.</p>
+        </div>
 
-const adapter = await navigator.gpu.requestAdapter();
-const hasNative = adapter.features.has(RAY_QUERY_FEATURE_NAME);
-const device = await adapter.requestDevice(
-  hasNative ? { requiredFeatures: [RAY_QUERY_FEATURE_NAME] } : {}
+        <div class="demos-grid">
+          <article class="demo-card">
+            <a class="demo-media demo-link" data-base="demos/sponza.html" href="demos/sponza.html">
+              <img src="assets/previews/sponza.jpg" alt="Crytek Sponza WebGPU Path Tracing" loading="lazy">
+              <span class="demo-badge">Flagship · 262k tris</span>
+            </a>
+            <div class="demo-body">
+              <h3>Crytek Sponza — Path Tracing &amp; SVGF</h3>
+              <p>Authentic Khronos Crytek Sponza glTF with 25 PBR textures, multi-bounce Global Illumination, soft sunlight, temporal accumulation, and demodulated À-Trous denoising.</p>
+              <div class="demo-foot">
+                <div class="tags"><span class="tag">262k glTF</span><span class="tag">GI + SVGF</span><span class="tag">WASD Fly</span></div>
+                <a class="btn sm primary demo-link" data-base="demos/sponza.html" href="demos/sponza.html">Launch →</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="demo-card">
+            <a class="demo-media demo-link" data-base="demos/cornell.html" href="demos/cornell.html">
+              <img src="assets/previews/cornell.jpg" alt="Ray-Traced Cornell Box" loading="lazy">
+              <span class="demo-badge">Scene 2 · Soft Shadows</span>
+            </a>
+            <div class="demo-body">
+              <h3>Ray-Traced Cornell Box</h3>
+              <p>Multi-bounce mirror and glossy reflections, jittered area-light soft shadows, smooth barycentric normals, and live material presets.</p>
+              <div class="demo-foot">
+                <div class="tags"><span class="tag">Soft Shadows</span><span class="tag">Glossy Refl</span></div>
+                <a class="btn sm demo-link" data-base="demos/cornell.html" href="demos/cornell.html">Launch →</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="demo-card">
+            <a class="demo-media demo-link" data-base="demos/arena.html" href="demos/arena.html">
+              <img src="assets/previews/arena.jpg" alt="Dynamic Multi-Instance RT Arena" loading="lazy">
+              <span class="demo-badge">Scene 3 · Dynamic TLAS</span>
+            </a>
+            <div class="demo-body">
+              <h3>Dynamic Multi-Instance RT Arena</h3>
+              <p>Up to 20 animated BLAS/TLAS instances rebuilt every frame with <code>instance_custom_data</code> procedural materials, Fresnel reflections, and orbiting light shadows.</p>
+              <div class="demo-foot">
+                <div class="tags"><span class="tag">Dynamic TLAS</span><span class="tag">20 Instances</span></div>
+                <a class="btn sm demo-link" data-base="demos/arena.html" href="demos/arena.html">Launch →</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="demo-card">
+            <a class="demo-media demo-link" data-base="demos/glass-ao.html" href="demos/glass-ao.html">
+              <img src="assets/previews/glass-ao.jpg" alt="Glass Dielectrics and Ray-Traced AO" loading="lazy">
+              <span class="demo-badge">Scene 4 · Dielectrics &amp; AO</span>
+            </a>
+            <div class="demo-body">
+              <h3>Glass Dielectrics &amp; Ray-Traced AO</h3>
+              <p>Smooth normals via <code>barycentrics</code>, Snell refraction &amp; TIR via <code>front_face</code>, <code>object_to_world</code> transforms, stratified hemisphere AO, and debug views.</p>
+              <div class="demo-foot">
+                <div class="tags"><span class="tag">barycentrics</span><span class="tag">front_face</span><span class="tag">RT AO</span></div>
+                <a class="btn sm demo-link" data-base="demos/glass-ao.html" href="demos/glass-ao.html">Launch →</a>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture & Neural Denoiser Research -->
+    <section id="architecture">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-kicker">Architecture</div>
+          <h2>Zero-overhead DXR 1.1. Automatic BVH fallback.</h2>
+          <p class="sec-desc">One SDK call inspects <code>adapter.features.has("ray-query")</code> and selects the optimal backend transparently.</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Dual-Backend Execution</h3>
+            <table>
+              <thead>
+                <tr><th>Environment</th><th>Mode</th><th>Path</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Magma / MegaBrowser</strong></td>
+                  <td><code>"hardware"</code></td>
+                  <td>Direct native DXR 1.1 pass-through</td>
+                </tr>
+                <tr>
+                  <td><strong>Chrome / Edge / Firefox / Safari</strong></td>
+                  <td><code>"software-bvh"</code></td>
+                  <td>2-level 8-bin SAH BVH + WGSL transpile</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <h3>2024–2026 Neural Denoiser Research</h3>
+            <p>
+              Survey of the newest neural &amp; real-time path tracing denoisers on GitHub — including Neural Ray Reconstruction,
+              online neural cross-regression, neural kernel-predicting transformers, Cooperative Vectors / Slang, and WebGPU compute denoisers.
+            </p>
+            <div style="margin-top:auto">
+              <a class="btn" href="denoiser-research.html">Explore Neural Denoiser Survey →</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start -->
+    <section id="quickstart">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-kicker">Developer Experience</div>
+          <h2>Drop in. Trace rays in 10 lines.</h2>
+        </div>
+
+        <div class="grid-2">
+          <div class="code-card">
+            <div class="code-head"><span>init.ts</span><span>TypeScript / WebGPU</span></div>
+<pre><span class="kw">import</span> { installMagmaRayQueryShim, RAY_QUERY_FEATURE_NAME } <span class="kw">from</span> <span class="str">"magma-ray-query-shim"</span>;
+
+<span class="kw">const</span> adapter = <span class="kw">await</span> navigator.gpu.<span class="fn">requestAdapter</span>();
+<span class="kw">const</span> hasDXR  = adapter.features.<span class="fn">has</span>(RAY_QUERY_FEATURE_NAME);
+<span class="kw">const</span> device  = <span class="kw">await</span> adapter.<span class="fn">requestDevice</span>(
+  hasDXR ? { requiredFeatures: [RAY_QUERY_FEATURE_NAME] } : {}
 );
 
-const { mode } = installMagmaRayQueryShim(device, { forceSoftware: false });
-console.log("RT backend:", mode); // "hardware" | "software-bvh"</code></pre>
-        </div>
+<span class="kw">const</span> { mode } = <span class="fn">installMagmaRayQueryShim</span>(device);
+console.<span class="fn">log</span>(<span class="str">"RT backend:"</span>, mode); <span class="cm">// "hardware" | "software-bvh"</span></pre>
+          </div>
 
-        <div>
-          <h3>2. Inline WGSL Ray Query</h3>
-<pre><code>enable magma_ray_query;
+          <div class="code-card">
+            <div class="code-head"><span>pathtracer.wgsl</span><span>WGSL Inline Ray Query</span></div>
+<pre><span class="kw">enable</span> magma_ray_query;
 
-@group(0) @binding(0) var scene: acceleration_structure;
+@group(<span class="num">0</span>) @binding(<span class="num">0</span>) <span class="kw">var</span> scene: acceleration_structure;
 
-fn traceRay(origin: vec3&lt;f32&gt;, dir: vec3&lt;f32&gt;) -&gt; RayIntersection {
-  var rq: ray_query;
-  let desc = RayDesc(1u, 0xFFu, 0.002, 100.0, origin, dir);
-  rayQueryInitialize(&amp;rq, scene, desc);
-  while (rayQueryProceed(&amp;rq)) {}
-  return rayQueryGetCommittedIntersection(&amp;rq);
-}</code></pre>
-          <p style="font-size:13px;color:var(--muted);margin-top:10px">
-            <code>RayIntersection</code> fields: <code>kind</code>, <code>t</code>, <code>instance_custom_data</code>,
-            <code>instance_index</code>, <code>geometry_index</code>, <code>primitive_index</code>,
-            <code>barycentrics</code>, <code>front_face</code>, <code>object_to_world</code>, <code>world_to_object</code>.
-          </p>
+<span class="kw">fn</span> <span class="fn">traceRay</span>(origin: vec3&lt;f32&gt;, dir: vec3&lt;f32&gt;) -&gt; RayIntersection {
+  <span class="kw">var</span> rq: ray_query;
+  <span class="kw">let</span> desc = <span class="fn">RayDesc</span>(<span class="num">1u</span>, <span class="num">0xFFu</span>, <span class="num">0.002</span>, <span class="num">150.0</span>, origin, dir);
+  <span class="fn">rayQueryInitialize</span>(&amp;rq, scene, desc);
+  <span class="kw">while</span> (<span class="fn">rayQueryProceed</span>(&amp;rq)) {}
+  <span class="kw">return</span> <span class="fn">rayQueryGetCommittedIntersection</span>(&amp;rq);
+}</pre>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
   <footer>
-    <div class="container">
-      <code>magma-ray-query-shim</code> — MIT License • Self-contained WebGPU Ray Tracing Showcase
+    <div class="container footer-inner">
+      <div><strong>magma-ray-query-shim</strong> · MIT License · External Developer SDK Polyfill</div>
+      <div class="footer-links">
+        <a href="https://github.com/magma-engine/magma-ray-query-shim" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://www.npmjs.com/package/magma-ray-query-shim" target="_blank" rel="noopener">npm</a>
+        <a href="denoiser-research.html">Denoiser Research</a>
+        <a class="demo-link" data-base="demos/sponza.html" href="demos/sponza.html">Sponza Demo</a>
+      </div>
     </div>
   </footer>
 
@@ -222,37 +291,59 @@ fn traceRay(origin: vec3&lt;f32&gt;, dir: vec3&lt;f32&gt;) -&gt; RayIntersection
       const infoEl = document.getElementById("adapter-info");
       const forceSwEl = document.getElementById("force-sw");
       const heroFrame = document.getElementById("hero-frame");
+      const heroOpenFull = document.getElementById("hero-open-full");
       const demoLinks = Array.from(document.querySelectorAll(".demo-link"));
+      const tabs = Array.from(document.querySelectorAll(".studio-tab"));
+      const copyBtn = document.getElementById("copy-cli");
 
+      let activeDemo = "demos/sponza.html";
       let nativeCapable = false;
 
-      function syncLinks() {
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText("npm i magma-ray-query-shim");
+          copyBtn.textContent = "Copied!";
+          setTimeout(() => (copyBtn.textContent = "Copy"), 1500);
+        } catch (_) {}
+      });
+
+      function syncAll() {
         const sw = forceSwEl.checked;
+        const suffix = sw ? "?software=1" : "";
         for (const a of demoLinks) {
-          const base = a.getAttribute("data-base");
-          a.href = sw ? `${base}?software=1` : base;
+          a.href = a.getAttribute("data-base") + suffix;
         }
-        const targetHero = sw ? "demos/sponza.html?software=1" : "demos/sponza.html";
-        if (!heroFrame.getAttribute("src").endsWith(targetHero)) {
-          heroFrame.src = targetHero;
+        const target = activeDemo + suffix;
+        heroOpenFull.href = target;
+        if (heroFrame.getAttribute("src") !== target) {
+          heroFrame.src = target;
         }
         if (nativeCapable && !sw) {
           pill.className = "pill hw";
-          pill.innerHTML = `<span class="dot"></span> Native DXR 1.1 Hardware (mode: "hardware")`;
+          pill.innerHTML = `<span class="dot"></span> Native DXR 1.1 (hardware)`;
         } else if (navigator.gpu) {
           pill.className = "pill sw";
           pill.innerHTML = nativeCapable
-            ? `<span class="dot"></span> Forced Software BVH (mode: "software-bvh")`
-            : `<span class="dot"></span> Software BVH Compute (mode: "software-bvh")`;
+            ? `<span class="dot"></span> Forced Software BVH`
+            : `<span class="dot"></span> Software BVH Compute`;
         }
       }
 
-      forceSwEl.addEventListener("change", syncLinks);
+      tabs.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          tabs.forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeDemo = btn.getAttribute("data-demo");
+          syncAll();
+        });
+      });
+
+      forceSwEl.addEventListener("change", syncAll);
 
       if (!navigator.gpu) {
         pill.className = "pill err";
         pill.innerHTML = `<span class="dot"></span> WebGPU Unavailable`;
-        infoEl.textContent = "This browser does not expose navigator.gpu.";
+        infoEl.textContent = "No navigator.gpu in this browser";
         return;
       }
 
@@ -260,22 +351,22 @@ fn traceRay(origin: vec3&lt;f32&gt;, dir: vec3&lt;f32&gt;) -&gt; RayIntersection
         const adapter = await navigator.gpu.requestAdapter();
         if (!adapter) {
           pill.className = "pill err";
-          pill.innerHTML = `<span class="dot"></span> No WebGPU Adapter`;
+          pill.innerHTML = `<span class="dot"></span> No GPU Adapter`;
           return;
         }
         nativeCapable = adapter.features.has("ray-query");
         const ai = adapter.info || {};
-        const desc = [ai.vendor, ai.architecture, ai.description].filter(Boolean).join(" • ");
-        infoEl.textContent = desc ? `Adapter: ${desc}` : "WebGPU Adapter Ready";
+        const desc = [ai.vendor, ai.architecture, ai.description].filter(Boolean).join(" · ");
+        infoEl.textContent = desc ? `GPU: ${desc}` : "WebGPU Ready";
 
         const device = await adapter.requestDevice(nativeCapable ? { requiredFeatures: ["ray-query"] } : {});
         const res = installMagmaRayQueryShim(device, { forceSoftware: !nativeCapable });
         device.destroy();
         forceSwEl.checked = res.mode !== "hardware";
-        syncLinks();
+        syncAll();
       } catch (err) {
         pill.className = "pill err";
-        pill.innerHTML = `<span class="dot"></span> Init Error: ${err.message}`;
+        pill.innerHTML = `<span class="dot"></span> ${err.message}`;
       }
     })();
   </script>

@@ -3,82 +3,101 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>20 Real-Time Ray Tracing Denoiser Repos (2023–2026) — magma-ray-query-shim</title>
+  <title>20 Modern Neural Ray Tracing Denoisers (2024–2026) — magma-ray-query-shim</title>
   <link rel="stylesheet" href="assets/styles.css">
 </head>
 <body>
-  <header class="hero" style="padding:36px 0 28px">
-    <div class="container">
-      <div class="badge-row">
-        <a class="pill" href="index.html">← Back to Showcase</a>
-        <span class="pill hw">20 Verified GitHub Repos (2023–2026)</span>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        </span>
+        <span>magma-ray-query-shim</span>
+      </a>
+      <div class="nav-actions">
+        <a class="btn sm" href="index.html">← Back to Showcase</a>
+        <a class="btn sm primary" href="demos/sponza.html">Launch Sponza</a>
       </div>
-      <h1>Real-Time Ray Tracing <span class="grad">Denoiser Survey</span></h1>
-      <p class="lead">
-        Comparison of 20 recent open-source GitHub repositories for real-time path tracing denoising across WebGPU/WGSL and native DXR/Vulkan.
+    </div>
+  </nav>
+
+  <header class="hero" style="padding:56px 0 40px">
+    <div class="container">
+      <div class="hero-badges">
+        <span class="pill hw"><span class="dot"></span> 20 Verified Neural Repos (2024–2026)</span>
+        <span class="pill">Zero Legacy SVGF</span>
+      </div>
+      <h1 style="font-size:clamp(2rem,4.2vw,3.1rem)">Modern Neural Ray Tracing<br>Denoisers (2024–2026)</h1>
+      <p class="hero-sub">
+        Concrete neural &amp; AI path-tracing denoisers you can integrate today across WebGPU/WGSL and Native DXR 1.1 / Vulkan (Cooperative Vectors, Slang, Tensor Cores, U-Nets, Transformers).
       </p>
     </div>
   </header>
 
   <main class="container">
-    <section>
-      <h2>Top Recommendations</h2>
+    <section style="padding:48px 0">
+      <div class="sec-head">
+        <div class="sec-kicker">Ship Today</div>
+        <h2>What to integrate right now.</h2>
+      </div>
       <div class="grid-2">
         <div class="card">
-          <div class="pill hw" style="align-self:flex-start">Best for WebGPU / WGSL</div>
-          <h3>Pure-WGSL SVGF / À-Trous Spatiotemporal Denoiser</h3>
+          <span class="pill hw" style="align-self:flex-start">WebGPU / WGSL (Browser)</span>
+          <h3>pmndrs/denoiser &amp; pissang/oidn-webgpu</h3>
           <p>
-            Modeled on <a href="https://github.com/JamesRandall/webgpu-doom-pathtracer" target="_blank">JamesRandall/webgpu-doom-pathtracer</a>
-            and <a href="https://github.com/Patryk27/strolle" target="_blank">Patryk27/strolle</a>.
-            Demodulates albedo, accumulates temporal history, and runs 3–5 edge-stopping À-Trous passes (~1–3 ms) identically on both Magma DXR 1.1 and software BVH.
+            Runs <code>fp16</code> OIDN U-Net weights directly on WebGPU textures (<code>color</code>, <code>albedo</code>, <code>normal</code>) with zero CPU readback via WGSL compute, <code>onnxruntime-web</code> WebGPU EP, or WebNN. Best for progressive/converging frames, half-res preview, or camera-settle neural refinement.
           </p>
         </div>
         <div class="card">
-          <div class="pill" style="align-self:flex-start">Best for Native DXR / High-End GPU</div>
-          <h3>NVIDIA Real-Time Denoisers (NRD: REBLUR + RELAX + SIGMA)</h3>
+          <span class="pill" style="align-self:flex-start">Native DXR 1.1 / Vulkan (Magma)</span>
+          <h3>vk_oidn · DLSS-RR / FSR-RR · RTXNS Slang</h3>
           <p>
-            <a href="https://github.com/NVIDIA-RTX/NRD" target="_blank">NVIDIA-RTX/NRD</a> (integrated in
-            <a href="https://github.com/NVIDIA-RTX/RTXPT" target="_blank">NVIDIA-RTX/RTXPT</a>).
-            Cross-vendor DX12/Vulkan shader library purpose-built for 0.5–1 spp path tracing and ReSTIR GI/DI with optional DLSS-RR path compatibility.
+            <strong>Open-source cross-vendor:</strong> <a href="https://github.com/nvpro-samples/vk_oidn" target="_blank">nvpro-samples/vk_oidn</a> (Slang fused U-Net + <code>VK_KHR_cooperative_matrix</code>).<br>
+            <strong>60 FPS temporal neural:</strong> DLSS-RR (<a href="https://github.com/nvpro-samples/vk_denoise_dlssrr" target="_blank">vk_denoise_dlssrr</a>) &amp; FSR Ray Regeneration (<a href="https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK" target="_blank">FidelityFX-SDK</a>).<br>
+            <strong>Custom in-shader neural (2025–2026):</strong> <a href="https://github.com/NVIDIA-RTX/RTXNS" target="_blank">NVIDIA-RTX/RTXNS</a> + <a href="https://github.com/shader-slang/neural-shading-s25" target="_blank">shader-slang/neural-shading-s25</a> (Cooperative Vectors SM 6.9 / Vulkan).
           </p>
         </div>
       </div>
     </section>
 
-    <section>
-      <h2>All 20 Verified GitHub Repositories</h2>
+    <section style="padding:48px 0">
+      <div class="sec-head">
+        <div class="sec-kicker">2024–2026 Benchmark</div>
+        <h2>20 Verified Neural Denoiser Repositories</h2>
+      </div>
       <div style="overflow-x:auto">
         <table>
           <thead>
-            <tr><th>#</th><th>Repository</th><th>Recency</th><th>Algorithm</th><th>Stack</th><th>Key Takeaway</th></tr>
+            <tr><th>#</th><th>Repository</th><th>Year / Venue</th><th>Neural Architecture</th><th>Stack</th></tr>
           </thead>
           <tbody>
-            <tr><td>1</td><td><a href="https://github.com/NVIDIA-RTX/NRD" target="_blank">NVIDIA-RTX/NRD</a></td><td>2024–2026</td><td>REBLUR, RELAX, SIGMA (SH/SG)</td><td>HLSL/GLSL/Slang</td><td>Industry standard for 1 spp real-time PT; cross-vendor DX12/Vulkan.</td></tr>
-            <tr><td>2</td><td><a href="https://github.com/NVIDIA-RTX/RTXPT" target="_blank">NVIDIA-RTX/RTXPT</a></td><td>2024–2026</td><td>NRD + DLSS-RR + ReSTIR PT + SHaRC</td><td>C++, Slang</td><td>Best end-to-end reference for path-space decomposition + denoising.</td></tr>
-            <tr><td>3</td><td><a href="https://github.com/NVIDIA-RTX/NRD-Sample" target="_blank">NVIDIA-RTX/NRD-Sample</a></td><td>2024–2026</td><td>NRD vs DLSS-RR sandbox</td><td>C++, HLSL</td><td>Direct A/B benchmark between analytic NRD and neural DLSS-RR.</td></tr>
-            <tr><td>4</td><td><a href="https://github.com/nvpro-samples/vk_denoise_nrd" target="_blank">nvpro-samples/vk_denoise_nrd</a></td><td>2023–2025</td><td>Vulkan NRD spatiotemporal</td><td>C++, GLSL</td><td>Minimal focused reference for wiring NRD into Vulkan RT.</td></tr>
-            <tr><td>5</td><td><a href="https://github.com/nvpro-samples/vk_gltf_renderer" target="_blank">nvpro-samples/vk_gltf_renderer</a></td><td>2024–2026</td><td>DLSS-RR, OptiX, OIDN</td><td>C++, Slang</td><td>Production PBR glTF 2.0 PT comparing 3 major AI denoisers.</td></tr>
-            <tr><td>6</td><td><a href="https://github.com/NVIDIAGameWorks/Falcor" target="_blank">NVIDIAGameWorks/Falcor</a></td><td>2023–2026</td><td>SVGF, NRD, ReSTIR passes</td><td>C++, Slang</td><td>Gold-standard research testbed with clean Slang SVGF passes.</td></tr>
-            <tr><td>7</td><td><a href="https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK" target="_blank">GPUOpen/FidelityFX-SDK</a></td><td>2023–2026</td><td>Shadow/Reflection + FSR Ray Regen</td><td>C++, HLSL/GLSL</td><td>Fast tile-classified analytic filters + ML Ray Regeneration.</td></tr>
-            <tr><td>8</td><td><a href="https://github.com/GPUOpen-Effects/FidelityFX-Denoiser" target="_blank">GPUOpen/FidelityFX-Denoiser</a></td><td>2023–2024</td><td>Tile Shadow &amp; Reflection filters</td><td>HLSL, GLSL</td><td>MIT-licensed self-contained compute shaders easily ported to WGSL.</td></tr>
-            <tr><td>9</td><td><a href="https://github.com/JamesRandall/webgpu-doom-pathtracer" target="_blank">JamesRandall/webgpu-doom-pathtracer</a></td><td>2024–2025</td><td>SVGF-style temporal + À-Trous</td><td>TS, WGSL</td><td>60 FPS in browser without RT cores; pure WGSL compute.</td></tr>
-            <tr><td>10</td><td><a href="https://github.com/Patryk27/strolle" target="_blank">Patryk27/strolle</a></td><td>2023–2024</td><td>SVGF + ReSTIR DI/GI</td><td>Rust, WGSL</td><td>Full WGSL implementation pairing ReSTIR GI with SVGF.</td></tr>
-            <tr><td>11</td><td><a href="https://github.com/pmndrs/denoiser" target="_blank">pmndrs/denoiser</a></td><td>2024–2025</td><td>OIDN fp16 ONNX + FidelityFX WGSL</td><td>TS, WGSL</td><td>Best off-the-shelf WebGPU denoiser package with aux buffers.</td></tr>
-            <tr><td>12</td><td><a href="https://github.com/pissang/oidn-webgpu" target="_blank">pissang/oidn-webgpu</a></td><td>2024–2025</td><td>OIDN pre-trained U-Net in WGSL</td><td>TS, WGSL</td><td>Native-quality spatial AI denoising directly in WebGPU compute.</td></tr>
-            <tr><td>13</td><td><a href="https://github.com/gkjohnson/three-gpu-pathtracer" target="_blank">gkjohnson/three-gpu-pathtracer</a></td><td>2024–2026</td><td>Progressive PT + oidn-webgpu</td><td>JS, WGSL/GLSL</td><td>Production WebGPU aux buffer setup (albedo/normal) + OIDN hookup.</td></tr>
-            <tr><td>14</td><td><a href="https://github.com/GoldwinXS/three-realtime-rt" target="_blank">GoldwinXS/three-realtime-rt</a></td><td>2024–2025</td><td>À-Trous + Temporal + TAA</td><td>TS, GLSL</td><td>Clean SVGF-lite + TAA pipeline for real-time shadows/GI.</td></tr>
-            <tr><td>15</td><td><a href="https://github.com/DanielPettersson/solstrale-rust" target="_blank">DanielPettersson/solstrale-rust</a></td><td>2023–2025</td><td>Variance-guided À-Trous</td><td>Rust, WGSL</td><td>Lightweight wgpu/WGSL compute variance-guided À-Trous filter.</td></tr>
-            <tr><td>16</td><td><a href="https://github.com/RenderKit/oidn" target="_blank">RenderKit/oidn</a></td><td>2023–2025</td><td>Multi-vendor GPU U-Net (FAST)</td><td>C++/SYCL/CUDA</td><td>Academy Award-winning spatial AI denoiser; v2.3+ adds FAST mode.</td></tr>
-            <tr><td>17</td><td><a href="https://github.com/CGLab-GIST/cross-denoiser" target="_blank">CGLab-GIST/cross-denoiser</a></td><td>2024–2025</td><td>Online Neural Cross-Regression</td><td>Python/C++</td><td>SIGGRAPH Asia 2024: adapts online per-scene without offline bias.</td></tr>
-            <tr><td>18</td><td><a href="https://github.com/cg-tuwien/StatMC" target="_blank">cg-tuwien/StatMC</a></td><td>2024–2025</td><td>Statistical MC Denoising / StatER</td><td>C++, CUDA</td><td>SIGGRAPH Asia 2024/2025 rigorous variance estimation &amp; adaptive sampling.</td></tr>
-            <tr><td>19</td><td><a href="https://github.com/vga-group/tauray" target="_blank">vga-group/tauray</a></td><td>2023–2025</td><td>SVGF, BMFR, ReSTIR, Radiance Cascades</td><td>C++, GLSL</td><td>Side-by-side Vulkan benchmark of SVGF vs BMFR with ReSTIR.</td></tr>
-            <tr><td>20</td><td><a href="https://github.com/sultim-t/RayTracedGL1" target="_blank">sultim-t/RayTracedGL1</a></td><td>2023–2025</td><td>A-SVGF + ReSTIR DI/GI</td><td>C++, GLSL</td><td>Battle-tested gradient-guided A-SVGF handling fast lighting changes.</td></tr>
+            <tr><td>1</td><td><a href="https://github.com/nvpro-samples/vk_oidn" target="_blank">nvpro-samples/vk_oidn</a></td><td>2024–2026</td><td>Fused U-Net in Slang + <code>VK_KHR_cooperative_matrix</code></td><td>Slang, C++ / Vulkan</td></tr>
+            <tr><td>2</td><td><a href="https://github.com/nvpro-samples/vk_denoise_dlssrr" target="_blank">nvpro-samples/vk_denoise_dlssrr</a></td><td>2024–2026</td><td>DLSS Ray Reconstruction (temporal neural RR)</td><td>C++ / Vulkan, NGX</td></tr>
+            <tr><td>3</td><td><a href="https://github.com/NVIDIA-RTX/RTXPT" target="_blank">NVIDIA-RTX/RTXPT</a></td><td>2024–2026</td><td>Path-space decomposition + DLSS-RR + SHaRC</td><td>C++, Slang / DX12, Vulkan</td></tr>
+            <tr><td>4</td><td><a href="https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK" target="_blank">GPUOpen/FidelityFX-SDK</a></td><td>2024–2026</td><td>ML FSR Ray Regeneration + Neural Radiance Caching</td><td>C++, HLSL, GLSL</td></tr>
+            <tr><td>5</td><td><a href="https://github.com/NVIDIA-RTX/RTXNS" target="_blank">NVIDIA-RTX/RTXNS</a></td><td>2025–2026</td><td>In-shader Cooperative Vector MLPs (RTX Neural Shading)</td><td>Slang, HLSL / SM 6.9</td></tr>
+            <tr><td>6</td><td><a href="https://github.com/shader-slang/neural-shading-s25" target="_blank">shader-slang/neural-shading-s25</a></td><td>SIGGRAPH 2025–26</td><td>Slang Cooperative Vectors + GPU autodiff</td><td>Slang, slangpy / DX12, Vk</td></tr>
+            <tr><td>7</td><td><a href="https://github.com/arm/ai-ml-sdk-for-vulkan" target="_blank">arm/ai-ml-sdk-for-vulkan</a></td><td>2024–2026</td><td>Quantized temporal Neural Super Sampling + VK tensors</td><td>C++, Python / Vulkan</td></tr>
+            <tr><td>8</td><td><a href="https://github.com/maanHimself/OpenDLSS-NR" target="_blank">maanHimself/OpenDLSS-NR</a></td><td>2025–2026</td><td>Shifted-Window Transformer U-Net (Vulkan NR)</td><td>C++ / Vulkan</td></tr>
+            <tr><td>9</td><td><a href="https://github.com/LordRhysJones/OptiRR" target="_blank">LordRhysJones/OptiRR</a></td><td>2025–2026</td><td>DLSS-RR → FSR Ray Regeneration runtime bridge</td><td>C++ / DX12, Vulkan</td></tr>
+            <tr><td>10</td><td><a href="https://github.com/pmndrs/denoiser" target="_blank">pmndrs/denoiser</a></td><td>2024–2026</td><td>OIDN fp16 U-Net (WGSL / ONNX / WebNN) + FFX</td><td>TS, WGSL / WebGPU</td></tr>
+            <tr><td>11</td><td><a href="https://github.com/pissang/oidn-webgpu" target="_blank">pissang/oidn-webgpu</a></td><td>2024–2025</td><td>OIDN U-Net (<code>.tza</code>) in pure WGSL compute</td><td>TS, WGSL / WebGPU</td></tr>
+            <tr><td>12</td><td><a href="https://github.com/RenderKit/oidn" target="_blank">RenderKit/oidn</a></td><td>2024–2026 (v2.3–2.5)</td><td>Cross-vendor GPU U-Net (<code>OIDN_QUALITY_FAST</code>)</td><td>C++ / SYCL, CUDA, HIP</td></tr>
+            <tr><td>13</td><td><a href="https://github.com/CGLab-GIST/cross-denoiser" target="_blank">CGLab-GIST/cross-denoiser</a></td><td>SIGGRAPH Asia 2024</td><td>Online Neural Denoising with Cross-Regression</td><td>Python, C++ / Falcor</td></tr>
+            <tr><td>14</td><td><a href="https://github.com/CzzzzH/MLTD" target="_blank">CzzzzH/MLTD</a></td><td>SIGGRAPH 2024</td><td>Recurrent Transformer Blocks (Restormer + KPCN)</td><td>Python / PyTorch</td></tr>
+            <tr><td>15</td><td><a href="https://github.com/balintio/fssa" target="_blank">balintio/fssa</a></td><td>SIGGRAPH 2026</td><td>Learned Adaptive Sampling + Gather-Pyramidal Filter</td><td>Python / PyTorch</td></tr>
+            <tr><td>16</td><td><a href="https://github.com/Mishok43/IVD_NIRC" target="_blank">Mishok43/IVD_NIRC</a></td><td>Eurographics 2025</td><td>Fully-Fused Tiny Neural Incident Radiance Cache</td><td>C++, CUDA / Falcor</td></tr>
+            <tr><td>17</td><td><a href="https://github.com/pedrovfigueiredo/guiding-df" target="_blank">pedrovfigueiredo/guiding-df</a></td><td>EGSR 2025</td><td>Neural Path Guiding via Factorized 1D PDFs</td><td>Python, C++</td></tr>
+            <tr><td>18</td><td><a href="https://github.com/bgyss/nrp" target="_blank">bgyss/nrp</a></td><td>EGSR 2026</td><td>Neural Render Proxies (Hash-Grid Gathering)</td><td>Python / PyTorch</td></tr>
+            <tr><td>19</td><td><a href="https://github.com/vibe007/denoising-monte-carlo-renders-with-diffusion-models" target="_blank">vibe007/denoising-mc-diffusion</a></td><td>3DV 2025</td><td>Conditional Pixel-Space Diffusion Denoiser</td><td>Python / PyTorch</td></tr>
+            <tr><td>20</td><td><a href="https://github.com/CGLab-GIST/joint-self-attetion" target="_blank">CGLab-GIST/joint-self-attetion</a></td><td>CGI 2024</td><td>Dual/Joint Self-Attention Transformer</td><td>Python / PyTorch</td></tr>
           </tbody>
         </table>
       </div>
     </section>
   </main>
 
-  <footer><div class="container"><code>magma-ray-query-shim</code> — Real-Time Denoiser Research</div></footer>
+  <footer><div class="container"><strong>magma-ray-query-shim</strong> · Modern Neural Denoiser Research (2024–2026)</div></footer>
 </body>
 </html>
