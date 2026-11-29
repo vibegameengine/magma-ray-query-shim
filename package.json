@@ -1,6 +1,9 @@
 {
-  "name": "magma-ray-query-shim",
+  "name": "@vibegameengine/magma-ray-query-shim",
   "version": "0.1.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "WebGPU inline ray-query SDK shim: software 2-level SAH BVH compute fallback on standard browsers, zero-overhead native DXR 1.1 pass-through on Magma / Bedrock / MegaBrowser.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -44,7 +47,7 @@
   "homepage": "https://vibegameengine.github.io/magma-ray-query-shim/",
   "repository": {
     "type": "git",
-    "url": "https://github.com/vibegameengine/magma-ray-query-shim.git"
+    "url": "git+https://github.com/vibegameengine/magma-ray-query-shim.git"
   },
   "bugs": {
     "url": "https://github.com/vibegameengine/magma-ray-query-shim/issues"

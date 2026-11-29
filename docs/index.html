@@ -56,7 +56,7 @@
         <a class="btn lg primary demo-link" data-base="demos/sponza.html" href="demos/sponza.html">Launch Crytek Sponza →</a>
         <div class="cli-box">
           <span class="prompt">$</span>
-          <span>npm i magma-ray-query-shim</span>
+          <span>npm i @vibegameengine/magma-ray-query-shim</span>
           <button class="cli-copy" id="copy-cli" type="button">Copy</button>
         </div>
         <a class="btn lg" href="https://github.com/vibegameengine/magma-ray-query-shim" target="_blank" rel="noopener">View on GitHub</a>
@@ -241,7 +241,7 @@
         <div class="grid-2">
           <div class="code-card">
             <div class="code-head"><span>init.ts</span><span>TypeScript / WebGPU</span></div>
-<pre><span class="kw">import</span> { installMagmaRayQueryShim, RAY_QUERY_FEATURE_NAME } <span class="kw">from</span> <span class="str">"magma-ray-query-shim"</span>;
+<pre><span class="kw">import</span> { installMagmaRayQueryShim, RAY_QUERY_FEATURE_NAME } <span class="kw">from</span> <span class="str">"@vibegameengine/magma-ray-query-shim"</span>;
 
 <span class="kw">const</span> adapter = <span class="kw">await</span> navigator.gpu.<span class="fn">requestAdapter</span>();
 <span class="kw">const</span> hasDXR  = adapter.features.<span class="fn">has</span>(RAY_QUERY_FEATURE_NAME);
@@ -301,7 +301,7 @@ console.<span class="fn">log</span>(<span class="str">"RT backend:"</span>, mode
 
       copyBtn.addEventListener("click", async () => {
         try {
-          await navigator.clipboard.writeText("npm i magma-ray-query-shim");
+          await navigator.clipboard.writeText("npm i @vibegameengine/magma-ray-query-shim");
           copyBtn.textContent = "Copied!";
           setTimeout(() => (copyBtn.textContent = "Copy"), 1500);
         } catch (_) {}

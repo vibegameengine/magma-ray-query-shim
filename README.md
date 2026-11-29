@@ -1,4 +1,4 @@
-# magma-ray-query-shim
+# @vibegameengine/magma-ray-query-shim
 
 **[Live Interactive WebGPU Ray Tracing Showcase (Crytek Sponza 262k + Falcor SVGF + TAA) →](https://vibegameengine.github.io/magma-ray-query-shim/)**
 
@@ -14,7 +14,7 @@ Write **WebGPU hardware ray tracing** games once using inline ray queries (`enab
 ## Install
 
 ```bash
-npm install magma-ray-query-shim
+npm install @vibegameengine/magma-ray-query-shim
 ```
 
 Or drop in the global browser bundle:
@@ -26,7 +26,7 @@ Or drop in the global browser bundle:
 ## Quick Start
 
 ```ts
-import { installMagmaRayQueryShim, RAY_QUERY_FEATURE_NAME } from "magma-ray-query-shim";
+import { installMagmaRayQueryShim, RAY_QUERY_FEATURE_NAME } from "@vibegameengine/magma-ray-query-shim";
 
 const adapter = await navigator.gpu.requestAdapter();
 const requiredFeatures: GPUFeatureName[] = [];
