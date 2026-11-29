@@ -158,7 +158,7 @@
         @group(0) @binding(5) var<uniform> u: PTUniforms;
         @group(0) @binding(6) var<storage, read> vAttr: array<vec4<f32>>;     // 2 vec4s per vert: [nx,ny,nz,u], [v,0,0,0]
         @group(0) @binding(7) var<storage, read> indices: array<u32>;
-        @group(0) @binding(8) var<storage, read> matTriOff: array<u32>;
+        @group(0) @binding(8) var<storage, read> triMatIds: array<u32>;
         @group(0) @binding(9) var<storage, read> matParams: array<vec4<f32>>;
         @group(0) @binding(10) var albedoArr: texture_2d_array<f32>;
         @group(0) @binding(11) var texSamp: sampler;
@@ -242,8 +242,8 @@
             }
 
             let hitPos = rayOrigin + rayDir * hit.t;
-            let matId = hit.instance_custom_data;
-            let gTri = matTriOff[matId] + hit.primitive_index;
+            let gTri = hit.primitive_index;
+            let matId = triMatIds[gTri];
             let i0 = indices[gTri * 3u + 0u];
             let i1 = indices[gTri * 3u + 1u];
             let i2 = indices[gTri * 3u + 2u];
@@ -441,7 +441,7 @@
         { binding: 5, resource: { buffer: ptUniformBuf } },
         { binding: 6, resource: { buffer: scene.vAttrBuf } },
         { binding: 7, resource: { buffer: scene.idxAttrBuf } },
-        { binding: 8, resource: { buffer: scene.triOffBuf } },
+        { binding: 8, resource: { buffer: scene.triMatBuf } },
         { binding: 9, resource: { buffer: scene.matBuf } },
         { binding: 10, resource: scene.texArray.createView({ dimension: "2d-array" }) },
         { binding: 11, resource: texSamp },

@@ -1,6 +1,6 @@
 // Real Khronos Crytek Sponza glTF 2.0 loader for WebGPU Ray Query (`enable magma_ray_query;`).
-// Loads authentic 262,267-triangle Sponza geometry, normals, UVs, and 25 PBR baseColor textures
-// into per-material BLASes + a unified texture_2d_array<f32> for real-time path tracing.
+// Merges all 262,267 triangles into a single unified BLAS + per-triangle `triMatIds[]` buffer
+// to eliminate overlapping AABB traversal overhead on both software-bvh and DXR 1.1.
 window.SponzaGLTF = (function () {
   "use strict";
 
@@ -44,7 +44,6 @@ window.SponzaGLTF = (function () {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
     });
 
-    // Material metadata: vec4(baseR, baseG, baseB, roughness)
     const matParams = new Float32Array(matCount * 4);
     const canvas = document.createElement("canvas");
     canvas.width = TEX_SIZE;
@@ -82,7 +81,6 @@ window.SponzaGLTF = (function () {
           console.warn("Texture fallback for mat", mi, uri, err);
         }
       }
-      // Solid fallback color
       ctx2d.fillStyle = `rgb(${Math.round(bf[0] * 255)},${Math.round(bf[1] * 255)},${Math.round(bf[2] * 255)})`;
       ctx2d.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
       device.queue.copyExternalImageToTexture(
@@ -114,139 +112,124 @@ window.SponzaGLTF = (function () {
     }
     const [gltf, bin] = await Promise.all([gltfResp.json(), binResp.arrayBuffer()]);
 
-    // Group primitives by material (25 materials) so each material is a BLAS + TLAS instance!
-    const matCount = gltf.materials.length;
-    const buckets = Array.from({ length: matCount }, () => ({
-      pos: [],
-      nrmUv: [], // packed vec4(nx, ny, nz, u) + vec4(v, 0, 0, 0) -> actually 2 vec4s per vertex? Let's pack vec4(nx,ny,nz,u) and separate uvs? Even cleaner: 2 vec4s per vertex!
-      idx: [],
-      vertCount: 0,
-    }));
+    // Pre-count total vertices and indices to allocate flat typed arrays directly
+    let totalVerts = 0;
+    let totalIndices = 0;
+    for (const mesh of gltf.meshes) {
+      for (const prim of mesh.primitives) {
+        totalVerts += gltf.accessors[prim.attributes.POSITION].count;
+        totalIndices += gltf.accessors[prim.indices].count;
+      }
+    }
+    const totalTris = totalIndices / 3;
 
-    if (onProgress) onProgress("Unpacking 262,267 Sponza triangles…");
+    if (onProgress) onProgress(`Unpacking ${totalTris.toLocaleString()} Sponza triangles…`);
+    const allPos = new Float32Array(totalVerts * 3);
+    const allVAttr = new Float32Array(totalVerts * 8); // 2 vec4s per vert: [nx, ny, nz, u, v, 0, 0, 0]
+    const allIndices = new Uint32Array(totalIndices);
+    const triMatIds = new Uint32Array(totalTris);
+
+    let vOff = 0;
+    let iOff = 0;
+    let tOff = 0;
     for (const mesh of gltf.meshes) {
       for (const prim of mesh.primitives) {
         const mi = prim.material !== undefined ? prim.material : 0;
-        const b = buckets[mi];
         const pos = readAccessor(gltf, bin, prim.attributes.POSITION);
         const nrm = prim.attributes.NORMAL !== undefined ? readAccessor(gltf, bin, prim.attributes.NORMAL) : null;
         const uv = prim.attributes.TEXCOORD_0 !== undefined ? readAccessor(gltf, bin, prim.attributes.TEXCOORD_0) : null;
         const ind = readAccessor(gltf, bin, prim.indices);
 
-        const baseVert = b.vertCount;
         const vCount = pos.length / 3;
         for (let i = 0; i < vCount; i++) {
-          b.pos.push(pos[i * 3] * SCALE, pos[i * 3 + 1] * SCALE, pos[i * 3 + 2] * SCALE);
-          const nx = nrm ? nrm[i * 3] : 0;
-          const ny = nrm ? nrm[i * 3 + 1] : 1;
-          const nz = nrm ? nrm[i * 3 + 2] : 0;
-          const u = uv ? uv[i * 2] : 0;
-          const v = uv ? uv[i * 2 + 1] : 0;
-          b.nrmUv.push(nx, ny, nz, u, v, 0, 0, 0);
+          const vp = (vOff + i) * 3;
+          allPos[vp + 0] = pos[i * 3 + 0] * SCALE;
+          allPos[vp + 1] = pos[i * 3 + 1] * SCALE;
+          allPos[vp + 2] = pos[i * 3 + 2] * SCALE;
+
+          const va = (vOff + i) * 8;
+          allVAttr[va + 0] = nrm ? nrm[i * 3 + 0] : 0;
+          allVAttr[va + 1] = nrm ? nrm[i * 3 + 1] : 1;
+          allVAttr[va + 2] = nrm ? nrm[i * 3 + 2] : 0;
+          allVAttr[va + 3] = uv ? uv[i * 2 + 0] : 0;
+          allVAttr[va + 4] = uv ? uv[i * 2 + 1] : 0;
         }
         for (let i = 0; i < ind.length; i++) {
-          b.idx.push(baseVert + ind[i]);
+          allIndices[iOff++] = vOff + ind[i];
         }
-        b.vertCount += vCount;
-      }
-    }
-
-    // Concatenate global indexed vertex attributes & global triangle indices across all material buckets
-    let totalVerts = 0;
-    let totalIndices = 0;
-    const matTriOffsets = new Uint32Array(matCount);
-    const activeMats = [];
-    for (let mi = 0; mi < matCount; mi++) {
-      const b = buckets[mi];
-      if (b.idx.length === 0) continue;
-      matTriOffsets[mi] = totalIndices / 3;
-      activeMats.push({ mi, b, vertBase: totalVerts });
-      totalVerts += b.vertCount;
-      totalIndices += b.idx.length;
-    }
-
-    const globalVAttr = new Float32Array(totalVerts * 8); // 2 vec4s per vertex: [nx, ny, nz, u, v, 0, 0, 0]
-    const globalIndices = new Uint32Array(totalIndices);
-    let vCur = 0, iCur = 0;
-    for (const { b, vertBase } of activeMats) {
-      globalVAttr.set(b.nrmUv, vCur);
-      vCur += b.nrmUv.length;
-      for (let k = 0; k < b.idx.length; k++) {
-        globalIndices[iCur++] = vertBase + b.idx[k];
+        const pTris = ind.length / 3;
+        triMatIds.fill(mi, tOff, tOff + pTris);
+        tOff += pTris;
+        vOff += vCount;
       }
     }
 
     const vAttrBuf = device.createBuffer({
-      size: globalVAttr.byteLength,
+      size: allVAttr.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    device.queue.writeBuffer(vAttrBuf, 0, globalVAttr);
+    device.queue.writeBuffer(vAttrBuf, 0, allVAttr);
 
     const idxAttrBuf = device.createBuffer({
-      size: globalIndices.byteLength,
+      size: allIndices.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    device.queue.writeBuffer(idxAttrBuf, 0, globalIndices);
+    device.queue.writeBuffer(idxAttrBuf, 0, allIndices);
 
-    const triOffBuf = device.createBuffer({
-      size: Math.max(16, matTriOffsets.byteLength),
+    const triMatBuf = device.createBuffer({
+      size: triMatIds.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    device.queue.writeBuffer(triOffBuf, 0, matTriOffsets);
+    device.queue.writeBuffer(triMatBuf, 0, triMatIds);
 
-    // Load 25 real Sponza diffuse textures in parallel while building BLASes
     const texPromise = loadTextureArray(device, gltf, onProgress);
 
-    if (onProgress) onProgress("Building 2-level SAH BVH (262k tris)…");
+    if (onProgress) onProgress(`Building unified SAH BVH (${totalTris.toLocaleString()} tris)…`);
     const tBvh0 = performance.now();
-    const blasBuilds = [];
-    const instances = [];
-    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
 
-    for (const { mi, b } of activeMats) {
-      const posF32 = new Float32Array(b.pos);
-      const idxU32 = new Uint32Array(b.idx);
-      const vb = device.createBuffer({
-        size: posF32.byteLength,
-        usage: GPUBufferUsage.ACCELERATION_STRUCTURE_INPUT | GPUBufferUsage.COPY_DST,
-      });
-      device.queue.writeBuffer(vb, 0, posF32);
+    const vb = device.createBuffer({
+      size: allPos.byteLength,
+      usage: GPUBufferUsage.ACCELERATION_STRUCTURE_INPUT | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(vb, 0, allPos);
 
-      const ib = device.createBuffer({
-        size: idxU32.byteLength,
-        usage: GPUBufferUsage.ACCELERATION_STRUCTURE_INPUT | GPUBufferUsage.COPY_DST,
-      });
-      device.queue.writeBuffer(ib, 0, idxU32);
+    const ib = device.createBuffer({
+      size: allIndices.byteLength,
+      usage: GPUBufferUsage.ACCELERATION_STRUCTURE_INPUT | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(ib, 0, allIndices);
 
-      const blas = device.createBlas({
-        label: `sponza_mat_${mi}`,
-        geometries: [{
-          vertexFormat: "float32x3",
-          maxVertexCount: b.vertCount,
-          indexFormat: "uint32",
-          maxPrimitiveCount: idxU32.length / 3,
-          flags: 1,
-        }],
-      });
-      blasBuilds.push({
+    const blas = device.createBlas({
+      label: "sponza_unified",
+      geometries: [{
+        vertexFormat: "float32x3",
+        maxVertexCount: totalVerts,
+        indexFormat: "uint32",
+        maxPrimitiveCount: totalTris,
+        flags: 1,
+      }],
+    });
+    const tlas = device.createTlas({ label: "sponzaRealTlas", maxInstances: 1 });
+    const enc = device.createCommandEncoder();
+    enc.buildAccelerationStructures(
+      [{
         blas,
         geometries: [{
           vertexBuffer: vb,
           vertexStride: 12,
-          vertexCount: b.vertCount,
+          vertexCount: totalVerts,
           vertexFormat: "float32x3",
           indexBuffer: ib,
           indexFormat: "uint32",
-          indexCount: idxU32.length,
+          indexCount: totalIndices,
           flags: 1,
         }],
-      });
-      instances.push({ blas, transform: identity, customIndex: mi });
-    }
-
-    const tlas = device.createTlas({ label: "sponzaRealTlas", maxInstances: instances.length });
-    const enc = device.createCommandEncoder();
-    enc.buildAccelerationStructures(blasBuilds, [{ tlas, instances }]);
+      }],
+      [{
+        tlas,
+        instances: [{ blas, transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], customIndex: 0 }],
+      }]
+    );
     device.queue.submit([enc.finish()]);
     const bvhMs = Math.round(performance.now() - tBvh0);
 
@@ -255,11 +238,11 @@ window.SponzaGLTF = (function () {
       tlas,
       vAttrBuf,
       idxAttrBuf,
-      triOffBuf,
+      triMatBuf,
       texArray,
       matBuf,
-      instanceCount: instances.length,
-      triCount: totalIndices / 3,
+      instanceCount: 1,
+      triCount: totalTris,
       bvhMs,
     };
   }

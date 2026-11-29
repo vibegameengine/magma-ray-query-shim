@@ -461,21 +461,26 @@ for (var ii: u32 = 0u; ii < instCount; ii++) {
   let bvhBase = bitcast<u32>(instMeta.x);
   let triBase = bitcast<u32>(instMeta.y);
 
-  var stack: array<u32, 32>;
+  var stack: array<u32, 48>;
+  var stackT: array<f32, 48>;
   var sp: i32 = 0;
-  stack[0] = 0u;
-  sp = 1;
+  let rootB = nodesOffset + bvhBase * 2u;
+  let rootT = _magma_aabb_hit(${sceneVarName}[rootB].xyz, ${sceneVarName}[rootB + 1u].xyz, lOrig, lInvDir, tmin, bestT);
+  if (rootT <= bestT) {
+    stack[0] = 0u;
+    stackT[0] = rootT;
+    sp = 1;
+  }
 
   while (sp > 0) {
     sp -= 1;
+    if (stackT[sp] > bestT) {
+      continue;
+    }
     let nIdx = stack[sp];
     let nb = nodesOffset + (bvhBase + nIdx) * 2u;
     let n0 = ${sceneVarName}[nb];
     let n1 = ${sceneVarName}[nb + 1u];
-
-    if (_magma_aabb_hit(n0.xyz, n1.xyz, lOrig, lInvDir, tmin, bestT) > bestT) {
-      continue;
-    }
 
     let triCount = bitcast<u32>(n1.w);
     if (triCount > 0u) {
@@ -533,11 +538,31 @@ for (var ii: u32 = 0u; ii < instCount; ii++) {
     } else {
       let leftChild = nIdx + 1u;
       let rightChild = bitcast<u32>(n0.w);
-      if (sp < 30) {
-        stack[sp] = rightChild;
-        sp += 1;
-        stack[sp] = leftChild;
-        sp += 1;
+      let lb = nodesOffset + (bvhBase + leftChild) * 2u;
+      let rb = nodesOffset + (bvhBase + rightChild) * 2u;
+      let tL = _magma_aabb_hit(${sceneVarName}[lb].xyz, ${sceneVarName}[lb + 1u].xyz, lOrig, lInvDir, tmin, bestT);
+      let tR = _magma_aabb_hit(${sceneVarName}[rb].xyz, ${sceneVarName}[rb + 1u].xyz, lOrig, lInvDir, tmin, bestT);
+      let hitL = tL <= bestT;
+      let hitR = tR <= bestT;
+      if (hitL && hitR) {
+        if (sp < 46) {
+          // Push farther child first so closer child is popped first (front-to-back)
+          if (tL <= tR) {
+            stack[sp] = rightChild; stackT[sp] = tR; sp += 1;
+            stack[sp] = leftChild;  stackT[sp] = tL; sp += 1;
+          } else {
+            stack[sp] = leftChild;  stackT[sp] = tL; sp += 1;
+            stack[sp] = rightChild; stackT[sp] = tR; sp += 1;
+          }
+        }
+      } else if (hitL) {
+        if (sp < 47) {
+          stack[sp] = leftChild; stackT[sp] = tL; sp += 1;
+        }
+      } else if (hitR) {
+        if (sp < 47) {
+          stack[sp] = rightChild; stackT[sp] = tR; sp += 1;
+        }
       }
     }
   }
