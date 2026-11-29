@@ -52,8 +52,17 @@
       try {
         const resp = await fetchWithRetry(BASE_URL + uri);
         const blob = await resp.blob();
-        const bmp = await createImageBitmap(blob, { resizeWidth: size, resizeHeight: size, resizeQuality: "medium" });
-        device.queue.copyExternalImageToTexture({ source: bmp }, { texture: texArray, origin: [0, 0, layer] }, [size, size]);
+        const bmp = await createImageBitmap(blob, {
+          resizeWidth: size,
+          resizeHeight: size,
+          resizeQuality: "medium",
+          premultiplyAlpha: "none",
+        });
+        device.queue.copyExternalImageToTexture(
+          { source: bmp },
+          { texture: texArray, origin: [0, 0, layer], premultipliedAlpha: false },
+          [size, size]
+        );
         bmp.close();
         return true;
       } catch (err) {

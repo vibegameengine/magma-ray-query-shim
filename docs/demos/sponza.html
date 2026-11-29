@@ -113,7 +113,7 @@
 
   <script src="../assets/vendor/magma-rt-shim.global.js"></script>
   <script src="../assets/rt-common.js?v=3"></script>
-  <script src="../assets/sponza-gltf.js?v=3"></script>
+  <script src="../assets/sponza-gltf.js?v=4"></script>
   <script>
   (async () => {
     const statusEl = document.getElementById("status");
@@ -357,8 +357,41 @@
           return (D * gV * gL * F) / (4.0 * ndv * ndl + 1e-4);
         }
 
+        fn intersectSphere(ro: vec3<f32>, rd: vec3<f32>, center: vec3<f32>, radius: f32) -> f32 {
+          let oc = ro - center;
+          let b = dot(oc, rd);
+          let c = dot(oc, oc) - radius * radius;
+          let h = b * b - c;
+          if (h < 0.0) { return -1.0; }
+          let t = -b - sqrt(h);
+          return select(-1.0, t, t > 0.003);
+        }
+
+        fn getMirrorSphere(idx: u32, t: f32) -> vec4<f32> {
+          if (idx == 0u) {
+            return vec4<f32>(
+              -3.4 + sin(t * 0.55) * 1.45,
+              1.48 + sin(t * 1.15) * 0.26,
+              -0.30 + cos(t * 0.70) * 0.55,
+              0.88
+            );
+          }
+          return vec4<f32>(
+            -1.8 + cos(t * 0.65) * 1.35,
+            1.62 + cos(t * 1.05) * 0.30,
+            0.55 + sin(t * 0.80) * 0.68,
+            0.52
+          );
+        }
+
         // Fast Shadow Ray: 5u (ACCEPT_FIRST_HIT) for opaque 97% of scene; 1u alpha-test only on MASK materials!
         fn traceSunShadow(orig: vec3<f32>, dir: vec3<f32>) -> bool {
+          if (u.pad.z != 0u) {
+            let s0 = getMirrorSphere(0u, u.params.z);
+            if (intersectSphere(orig, dir, s0.xyz, s0.w) > 0.0) { return true; }
+            let s1 = getMirrorSphere(1u, u.params.z);
+            if (intersectSphere(orig, dir, s1.xyz, s1.w) > 0.0) { return true; }
+          }
           var sqFast: ray_query;
           rayQueryInitialize(&sqFast, scene, RayDesc(5u, 0xFFu, 0.005, 100.0, orig, dir));
           while (rayQueryProceed(&sqFast)) {}
@@ -396,16 +429,6 @@
             return true;
           }
           return true;
-        }
-
-        fn intersectSphere(ro: vec3<f32>, rd: vec3<f32>, center: vec3<f32>, radius: f32) -> f32 {
-          let oc = ro - center;
-          let b = dot(oc, rd);
-          let c = dot(oc, oc) - radius * radius;
-          let h = b * b - c;
-          if (h < 0.0) { return -1.0; }
-          let t = -b - sqrt(h);
-          return select(-1.0, t, t > 0.003);
         }
 
         // Round 6: Halton(2,3) low-discrepancy sub-pixel jitter (Brian Karis, SIGGRAPH 2014)
@@ -505,7 +528,7 @@
               );
               texSample = textureSampleLevel(albedoArr, texSamp, texUv, i32(matId), 0.0);
               let cutoff = matData[matId * 2u].w;
-              if (cutoff > 0.0 && texSample.a < cutoff && aSkip + 1u < maxSkip) {
+              if (cutoff > 0.0 && texSample.a < cutoff) {
                 curOrig = hitPos + rayDir * 0.002;
                 continue;
               }
@@ -531,18 +554,18 @@
             }
 
             if (bounce == 0u && u.pad.z != 0u) {
-              let sp0C = vec3<f32>(-2.8, 1.50, -0.55); let sp0R = 0.80;
-              let sp1C = vec3<f32>(-1.2, 1.25,  0.75); let sp1R = 0.58;
-              let t0 = intersectSphere(rayOrigin, rayDir, sp0C, sp0R);
-              let t1 = intersectSphere(rayOrigin, rayDir, sp1C, sp1R);
-              var sT = 1e9; var sC = sp0C; var sIsGold = false;
-              if (t0 > 0.0 && t0 < sT) { sT = t0; sC = sp0C; sIsGold = false; }
-              if (t1 > 0.0 && t1 < sT) { sT = t1; sC = sp1C; sIsGold = true; }
+              let sp0 = getMirrorSphere(0u, u.params.z);
+              let sp1 = getMirrorSphere(1u, u.params.z);
+              let t0 = intersectSphere(rayOrigin, rayDir, sp0.xyz, sp0.w);
+              let t1 = intersectSphere(rayOrigin, rayDir, sp1.xyz, sp1.w);
+              var sT = 1e9; var sC = sp0.xyz; var sIsGold = false;
+              if (t0 > 0.0 && t0 < sT) { sT = t0; sC = sp0.xyz; sIsGold = false; }
+              if (t1 > 0.0 && t1 < sT) { sT = t1; sC = sp1.xyz; sIsGold = true; }
               if (sT < 1e8 && (!gotHit || sT < totalT)) {
                 let sPos = rayOrigin + rayDir * sT;
                 let sN = normalize(sPos - sC);
-                let sAlbedo = select(vec3<f32>(0.96, 0.97, 0.99), vec3<f32>(0.98, 0.78, 0.30), sIsGold);
-                let sRough = select(0.0, 0.04, sIsGold);
+                let sAlbedo = select(vec3<f32>(0.95, 0.96, 0.98), vec3<f32>(0.98, 0.76, 0.26), sIsGold);
+                let sRough = select(0.0, 0.025, sIsGold);
                 primaryAlbedo = sAlbedo;
                 primaryPos = sPos;
                 primaryN = sN;
@@ -582,7 +605,9 @@
 
             let mBase = matData[matId * 2u];
             let mPbr  = matData[matId * 2u + 1u];
-            let albedo = max(texSample.rgb * mBase.rgb, vec3<f32>(0.03));
+            let isMasked = mBase.w > 0.0;
+            let rawRgb = select(texSample.rgb, texSample.rgb / max(texSample.a, 0.5), isMasked);
+            let albedo = max(rawRgb * mBase.rgb, vec3<f32>(0.03));
             let mrSample = textureSampleLevel(mrArr, texSamp, texUv, i32(matId), 0.0);
             let rough = clamp(mrSample.g * mPbr.y, 0.08, 1.0);
             let metal = clamp(mrSample.b * mPbr.x, 0.0, 1.0);
@@ -605,14 +630,16 @@
             let sAng = 2.0 * PI * rSun.x;
             let sRad = sqrt(rSun.y) * 0.022;
             let jitterSun = normalize(sunDir + (sunBasis[0] * cos(sAng) + sunBasis[1] * sin(sAng)) * sRad);
-            let ndl = max(dot(shadeN, jitterSun), 0.0);
+            let ndlFront = max(dot(shadeN, jitterSun), 0.0);
+            let ndlBack = select(0.0, max(-dot(shadeN, jitterSun), 0.0) * 0.45, isMasked);
+            let ndl = ndlFront + ndlBack;
             if (hitMirrorSphere && bounce == 1u) {
-              // Crisp mirror reflection of Sponza -> routed to unblurred directLight with clean shaded hemisphere fill (zero black dots!)
-              let skyFill = mix(vec3<f32>(0.08, 0.09, 0.12), vec3<f32>(0.18, 0.22, 0.30), clamp(shadeN.y * 0.5 + 0.5, 0.0, 1.0));
+              // Rich-contrast mirror reflection of Sponza (deep shaded arches + vivid banners + bright sunlit floor)
+              let skyFill = mix(vec3<f32>(0.045, 0.05, 0.065), vec3<f32>(0.13, 0.16, 0.22), clamp(shadeN.y * 0.5 + 0.5, 0.0, 1.0));
               var reflCol = albedo * skyFill;
               if (ndl > 0.0 && !traceSunShadow(hitPos + geomN * 0.008, jitterSun)) {
                 let specR = evalGGXDirect(shadeN, V, jitterSun, rough, f0);
-                reflCol += (albedo * ((1.0 - metal) / PI) + min(specR, vec3<f32>(2.0))) * ndl * sunCol;
+                reflCol += (albedo * ((1.0 - metal) / PI) + min(specR, vec3<f32>(2.5))) * ndl * sunCol;
               }
               directLight += reflCol;
               reflHitDist = totalT;
@@ -689,8 +716,8 @@
               }
             }
 
-            // Round 4: Short-Range Contact AO ray (tmax = 0.85m, fast 5u any-hit, temporally accumulated unblurred!)
-            if (bounce == 0u) {
+            // Round 4: Short-Range Contact AO ray (skipped on alpha-masked foliage so overlapping leaf quads never self-blacken!)
+            if (bounce == 0u && !isMasked) {
               let rAo = r2Sample(px, frameIdx, 9u);
               let aoDir = sampleCosineHemisphere(shadeN, rAo);
               if (dot(aoDir, geomN) > 0.01) {
@@ -735,7 +762,7 @@
             rayOrigin = hitPos + geomN * 0.01;
           }
 
-          if (isSky < 0.5 && !hitSky) {
+          if (isSky < 0.5 && !hitSky && !hitMirrorSphere) {
             indirectLight += throughput * vec3<f32>(0.06, 0.07, 0.10);
           }
 
@@ -1127,7 +1154,8 @@
             let h = clamp(histLen / 64.0, 0.0, 1.0);
             col = vec3<f32>(1.0 - h, h, 0.25);
           } else {
-            let indL = select(rawInd, denInd4.rgb * mix(0.45, 1.0, contactAO), showDen);
+            let isDeltaMirror = nC4.w <= 0.05;
+            let indL = select(select(rawInd, denInd4.rgb * mix(0.45, 1.0, contactAO), showDen), vec3<f32>(0.0), isDeltaMirror);
             var hdr = select(alb.rgb * (dirL + indL), alb.rgb, alb.a > 0.5) * u.exposure;
             if (aov == 1) { hdr = indL * u.exposure; }
             if (aov == 2) { hdr = dirL * u.exposure; }
