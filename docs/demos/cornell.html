@@ -29,8 +29,8 @@
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="shadowRays">Soft Shadow Rays</label><span class="val" id="shadowRays-val">2</span></div>
-        <input id="shadowRays" type="range" min="1" max="4" step="1" value="2">
+        <div class="ctrl-row"><label for="shadowRays">Soft Shadow Rays</label><span class="val" id="shadowRays-val">4</span></div>
+        <input id="shadowRays" type="range" min="1" max="4" step="1" value="4">
       </div>
 
       <div class="ctrl">
@@ -328,7 +328,11 @@
             for (var s: u32 = 0u; s < 4u; s++) {
               if (s >= shadowCount) { break; }
               let rnd = hash2(vec2<f32>(f32(gid.x), f32(gid.y)), f32(bounce * 4u + s));
-              let samplePt = u.lightPos.xyz + vec3<f32>((rnd.x * 2.0 - 1.0) * u.lightPos.w, 0.0, (rnd.y * 2.0 - 1.0) * u.lightPos.w);
+              let gx = f32(s & 1u);
+              let gz = f32((s >> 1u) & 1u);
+              let su = select(rnd.x, (gx + rnd.x) * 0.5, shadowCount >= 4u);
+              let sv = select(rnd.y, (gz + rnd.y) * 0.5, shadowCount >= 4u);
+              let samplePt = u.lightPos.xyz + vec3<f32>((su * 2.0 - 1.0) * u.lightPos.w, 0.0, (sv * 2.0 - 1.0) * u.lightPos.w);
               let toL = samplePt - hitPos;
               let lDist = length(toL);
               let L = toL / lDist;

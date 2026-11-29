@@ -972,6 +972,7 @@
         @group(0) @binding(5) var momentsT: texture_2d<f32>;
         @group(0) @binding(6) var outLdr: texture_storage_2d<rgba16float, write>;
         @group(0) @binding(7) var<uniform> u: ComposeU;
+        @group(0) @binding(8) var posT: texture_2d<f32>;
 
         fn agxDefaultContrastApprox(x: vec3<f32>) -> vec3<f32> {
           let x2 = x * x;
@@ -1011,10 +1012,40 @@
           let aov = i32(u.aovView);
           let alb = textureLoad(albedoT, p, 0);
           let dir4 = textureLoad(directT, p, 0);
-          let dirL = dir4.rgb;
-          let contactAO = clamp(dir4.a, 0.0, 1.0);
           let denInd4 = textureLoad(denIndT, p, 0);
           let rawInd = textureLoad(rawIndT, p, 0).rgb;
+          let histLen = textureLoad(momentsT, p, 0).z;
+          let showDen = (u.useDenoise > 0.5) && (uvX <= u.splitX);
+
+          // Cross-bilateral 3x3 direct-shadow & Contact-AO denoiser (demodulated -> zero albedo blur!)
+          var dirL = dir4.rgb;
+          var contactAO = clamp(dir4.a, 0.0, 1.0);
+          if (showDen && alb.a < 0.5) {
+            let zC = textureLoad(posT, p, 0).w;
+            let nC = textureLoad(normT, p, 0).xyz;
+            let phiZ = max(zC * 0.025, 0.015);
+            let k = array<f32, 3>(1.0, 0.5, 0.25);
+            var sumD = dir4 * 1.0;
+            var sumW = 1.0;
+            for (var dy: i32 = -1; dy <= 1; dy++) {
+              for (var dx: i32 = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) { continue; }
+                let q = clamp(p + vec2<i32>(dx, dy), vec2<i32>(0, 0), vec2<i32>(W - 1, H - 1));
+                let zP = textureLoad(posT, q, 0).w;
+                if (zP > 90.0) { continue; }
+                let nP = textureLoad(normT, q, 0).xyz;
+                let wN = pow(clamp(dot(nC, nP), 0.0, 1.0), 64.0);
+                let wZ = exp(-abs(zC - zP) / phiZ);
+                let w = wN * wZ * k[abs(dx) + abs(dy)];
+                sumD += textureLoad(directT, q, 0) * w;
+                sumW += w;
+              }
+            }
+            let filtD = sumD / sumW;
+            let blend = mix(1.0, 0.55, clamp((histLen - 4.0) / 16.0, 0.0, 1.0));
+            dirL = mix(dir4.rgb, filtD.rgb, blend);
+            contactAO = clamp(mix(dir4.a, filtD.a, blend), 0.0, 1.0);
+          }
 
           var col = vec3<f32>(0.0);
           if (aov == 5) {
@@ -1025,10 +1056,9 @@
             let v = clamp(sqrt(max(denInd4.a, 0.0)) * 2.5, 0.0, 1.0);
             col = vec3<f32>(v, v * (1.0 - v) * 2.5, 1.0 - v);
           } else if (aov == 4) {
-            let h = clamp(textureLoad(momentsT, p, 0).z / 64.0, 0.0, 1.0);
+            let h = clamp(histLen / 64.0, 0.0, 1.0);
             col = vec3<f32>(1.0 - h, h, 0.25);
           } else {
-            let showDen = (u.useDenoise > 0.5) && (uvX <= u.splitX);
             let indL = select(rawInd, denInd4.rgb * mix(0.45, 1.0, contactAO), showDen);
             var hdr = select(alb.rgb * (dirL + indL), alb.rgb, alb.a > 0.5) * u.exposure;
             if (aov == 1) { hdr = indL * u.exposure; }
@@ -1410,13 +1440,14 @@
         { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
       ],
     });
     const composePipe = device.createComputePipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [composeBgl] }),
       compute: { module: composeShader, entryPoint: "main" },
     });
-    const makeComposeBg = (dirT, cNrm, cMom) => device.createBindGroup({
+    const makeComposeBg = (dirT, cNrm, cMom, cPos) => device.createBindGroup({
       layout: composeBgl,
       entries: [
         { binding: 0, resource: dirT.createView() },
@@ -1427,10 +1458,11 @@
         { binding: 5, resource: cMom.createView() },
         { binding: 6, resource: curLdrTex.createView() },
         { binding: 7, resource: { buffer: composeUniformBuf } },
+        { binding: 8, resource: cPos.createView() },
       ],
     });
-    const composeBg0 = makeComposeBg(directB, normB, momentsB);
-    const composeBg1 = makeComposeBg(directA, normA, momentsA);
+    const composeBg0 = makeComposeBg(directB, normB, momentsB, posB);
+    const composeBg1 = makeComposeBg(directA, normA, momentsA, posA);
 
     const linearSamp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
     const taaBgl = device.createBindGroupLayout({
