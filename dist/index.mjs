@@ -1,18 +1,173 @@
-// Magma WebGPU Software BVH Compute Shim for `magma_ray_query`
-// Drop-in fallback when hardware DXR 1.1 (`magma_rt.dll` / "ray-query") is unavailable.
-// Exposes the exact same API: GPUBufferUsage.ACCELERATION_STRUCTURE_INPUT,
-// device.createBlas, device.createTlas, encoder.buildAccelerationStructures,
-// bindGroupLayout { accelerationStructure: {} }, bindGroup { resource: tlas },
-// and WGSL `enable magma_ray_query;` (`acceleration_structure`, `ray_query`, `RayDesc`, `RayIntersection`, `rayQuery*`).
+const BINS = 8;
 
+function boxArea(min, max) {
+  const e0 = max[0] - min[0];
+  const e1 = max[1] - min[1];
+  const e2 = max[2] - min[2];
+  return e0 * e1 + e1 * e2 + e2 * e0;
+}
 
-export const RAY_QUERY_FEATURE_NAME = "ray-query";
-export const ACCELERATION_STRUCTURE_INPUT = 0x0800;
+function computeBounds(tris, order, start, count) {
+  const bMin = [Infinity, Infinity, Infinity];
+  const bMax = [-Infinity, -Infinity, -Infinity];
+  const cMin = [Infinity, Infinity, Infinity];
+  const cMax = [-Infinity, -Infinity, -Infinity];
+  for (let i = start; i < start + count; i++) {
+    const t = tris[order[i]];
+    for (let a = 0; a < 3; a++) {
+      if (t.min[a] < bMin[a]) bMin[a] = t.min[a];
+      if (t.max[a] > bMax[a]) bMax[a] = t.max[a];
+      const c = t.centroid[a];
+      if (c < cMin[a]) cMin[a] = c;
+      if (c > cMax[a]) cMax[a] = c;
+    }
+  }
+  return { bMin, bMax, cMin, cMax };
+}
 
+function evaluateSahAxis(state, axis) {
+  const { tris, order, start, count, cMin, cMax } = state;
+  const span = cMax[axis] - cMin[axis];
+  if (span < 1e-6) return { cost: Infinity, split: 0 };
 
-const AS_INPUT_FLAG = 0x0800;
+  const binCount = new Int32Array(BINS);
+  const binMin = Array.from({ length: BINS }, () => [Infinity, Infinity, Infinity]);
+  const binMax = Array.from({ length: BINS }, () => [-Infinity, -Infinity, -Infinity]);
+  const scale = BINS / span;
 
-// Invert 3x4 row-major affine matrix [m00..m03, m10..m13, m20..m23]
+  for (let i = start; i < start + count; i++) {
+    const t = tris[order[i]];
+    const b = Math.min(BINS - 1, Math.max(0, Math.floor((t.centroid[axis] - cMin[axis]) * scale)));
+    binCount[b]++;
+    for (let a = 0; a < 3; a++) {
+      if (t.min[a] < binMin[b][a]) binMin[b][a] = t.min[a];
+      if (t.max[a] > binMax[b][a]) binMax[b][a] = t.max[a];
+    }
+  }
+
+  const leftArea = new Float32Array(BINS - 1);
+  const leftCount = new Int32Array(BINS - 1);
+  const curMin = [Infinity, Infinity, Infinity];
+  const curMax = [-Infinity, -Infinity, -Infinity];
+  let sum = 0;
+  for (let i = 0; i < BINS - 1; i++) {
+    sum += binCount[i];
+    leftCount[i] = sum;
+    for (let a = 0; a < 3; a++) {
+      if (binMin[i][a] < curMin[a]) curMin[a] = binMin[i][a];
+      if (binMax[i][a] > curMax[a]) curMax[a] = binMax[i][a];
+    }
+    leftArea[i] = sum > 0 ? boxArea(curMin, curMax) : 0;
+  }
+
+  curMin.fill(Infinity);
+  curMax.fill(-Infinity);
+  sum = 0;
+  let bestCost = Infinity;
+  let bestSplit = 0;
+  for (let i = BINS - 1; i > 0; i--) {
+    sum += binCount[i];
+    for (let a = 0; a < 3; a++) {
+      if (binMin[i][a] < curMin[a]) curMin[a] = binMin[i][a];
+      if (binMax[i][a] > curMax[a]) curMax[a] = binMax[i][a];
+    }
+    const rArea = sum > 0 ? boxArea(curMin, curMax) : 0;
+    const cost = leftCount[i - 1] * leftArea[i - 1] + sum * rArea;
+    if (leftCount[i - 1] > 0 && sum > 0 && cost < bestCost) {
+      bestCost = cost;
+      bestSplit = cMin[axis] + (i * span) / BINS;
+    }
+  }
+  return { cost: bestCost, split: bestSplit };
+}
+
+function findBestSahSplit(state, leafCost) {
+  let bestAxis = -1;
+  let bestSplit = 0;
+  let bestCost = leafCost;
+  for (let axis = 0; axis < 3; axis++) {
+    const res = evaluateSahAxis(state, axis);
+    if (res.cost < bestCost) {
+      bestCost = res.cost;
+      bestAxis = axis;
+      bestSplit = res.split;
+    }
+  }
+  return { bestAxis, bestSplit };
+}
+
+function partitionRange(state, axis, split) {
+  const { tris, order, start, count } = state;
+  let i = start;
+  let j = start + count - 1;
+  while (i <= j) {
+    if (tris[order[i]].centroid[axis] < split) {
+      i++;
+    } else {
+      const tmp = order[i];
+      order[i] = order[j];
+      order[j] = tmp;
+      j--;
+    }
+  }
+  return i;
+}
+
+function buildBlasBVH(tris) {
+  const n = tris.length;
+  if (n === 0) {
+    return {
+      nodes: [{ min: [0, 0, 0], max: [0, 0, 0], leftOrFirst: 0, count: 0 }],
+      tris: [],
+      rootMin: [0, 0, 0],
+      rootMax: [0, 0, 0],
+    };
+  }
+  const order = new Int32Array(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  const nodes = [];
+
+  function buildNode(start, count) {
+    const nodeIdx = nodes.length;
+    const { bMin, bMax, cMin, cMax } = computeBounds(tris, order, start, count);
+    nodes.push({ min: bMin, max: bMax, leftOrFirst: start, count });
+    if (count <= 2) return nodeIdx;
+
+    const state = { tris, order, start, count, cMin, cMax };
+    const { bestAxis, bestSplit } = findBestSahSplit(state, count * boxArea(bMin, bMax));
+    if (bestAxis < 0) return nodeIdx;
+
+    const mid = partitionRange(state, bestAxis, bestSplit);
+    const leftN = mid - start;
+    if (leftN === 0 || leftN === count) return nodeIdx;
+
+    const leftIdx = buildNode(start, leftN);
+    buildNode(mid, count - leftN);
+    nodes[nodeIdx].leftOrFirst = leftIdx;
+    nodes[nodeIdx].count = 0;
+    return nodeIdx;
+  }
+
+  buildNode(0, n);
+  const orderedTris = new Array(n);
+  for (let i = 0; i < n; i++) orderedTris[i] = tris[order[i]];
+  return { nodes, tris: orderedTris, rootMin: nodes[0].min, rootMax: nodes[0].max };
+}
+
+function pushTri(tris, tri) {
+  const { a, b, c, primIdx, geomIdx } = tri;
+  tris.push({
+    v0: a,
+    e1: [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+    e2: [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+    primIdx,
+    geomIdx,
+    min: [Math.min(a[0], b[0], c[0]), Math.min(a[1], b[1], c[1]), Math.min(a[2], b[2], c[2])],
+    max: [Math.max(a[0], b[0], c[0]), Math.max(a[1], b[1], c[1]), Math.max(a[2], b[2], c[2])],
+    centroid: [(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3],
+  });
+}
+
 function invert3x4(m) {
   const a00 = m[0], a01 = m[1], a02 = m[2], tx = m[3];
   const a10 = m[4], a11 = m[5], a12 = m[6], ty = m[7];
@@ -37,7 +192,6 @@ function invert3x4(m) {
   const itx = -(r00 * tx + r01 * ty + r02 * tz);
   const ity = -(r10 * tx + r11 * ty + r12 * tz);
   const itz = -(r20 * tx + r21 * ty + r22 * tz);
-
   return [r00, r01, r02, itx, r10, r11, r12, ity, r20, r21, r22, itz];
 }
 
@@ -65,169 +219,87 @@ function transformAABB(min, max, m) {
   return { min: outMin, max: outMax };
 }
 
-// Binned SAH BVH builder (8 bins) over flat triangles
-// Each triangle: { v0:[3], e1:[3], e2:[3], primIdx, geomIdx, cx, cy, cz, min:[3], max:[3] }
-function buildBlasBVH(tris) {
-  const n = tris.length;
-  if (n === 0) {
-    return {
-      nodes: [{ min: [0, 0, 0], max: [0, 0, 0], leftOrFirst: 0, count: 0 }],
-      tris: [],
-      rootMin: [0, 0, 0],
-      rootMax: [0, 0, 0],
-    };
+const IDENTITY_3X4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+
+function computeRightChildren(nodes) {
+  const rightOf = new Int32Array(nodes.length);
+  function calcSubtree(idx) {
+    if (nodes[idx].count > 0) return 1;
+    const leftIdx = idx + 1;
+    const leftSize = calcSubtree(leftIdx);
+    const rightIdx = leftIdx + leftSize;
+    rightOf[idx] = rightIdx;
+    return 1 + leftSize + calcSubtree(rightIdx);
   }
-  const order = new Int32Array(n);
-  for (let i = 0; i < n; i++) order[i] = i;
-
-  const nodes = [];
-  const BINS = 8;
-
-  function buildNode(start, count) {
-    const nodeIdx = nodes.length;
-    const bMin = [Infinity, Infinity, Infinity];
-    const bMax = [-Infinity, -Infinity, -Infinity];
-    const cMin = [Infinity, Infinity, Infinity];
-    const cMax = [-Infinity, -Infinity, -Infinity];
-    for (let i = start; i < start + count; i++) {
-      const t = tris[order[i]];
-      for (let a = 0; a < 3; a++) {
-        if (t.min[a] < bMin[a]) bMin[a] = t.min[a];
-        if (t.max[a] > bMax[a]) bMax[a] = t.max[a];
-        const c = t.centroid[a];
-        if (c < cMin[a]) cMin[a] = c;
-        if (c > cMax[a]) cMax[a] = c;
-      }
-    }
-    nodes.push({ min: bMin, max: bMax, leftOrFirst: start, count });
-
-    if (count <= 2) {
-      return nodeIdx;
-    }
-
-    // Evaluate binned SAH across 3 axes
-    let bestAxis = -1;
-    let bestSplit = 0;
-    let bestCost = Infinity;
-    const parentExtent = [bMax[0] - bMin[0], bMax[1] - bMin[1], bMax[2] - bMin[2]];
-    const parentArea =
-      parentExtent[0] * parentExtent[1] +
-      parentExtent[1] * parentExtent[2] +
-      parentExtent[2] * parentExtent[0];
-    const leafCost = count * parentArea;
-
-    for (let axis = 0; axis < 3; axis++) {
-      const span = cMax[axis] - cMin[axis];
-      if (span < 1e-6) continue;
-      const binCount = new Int32Array(BINS);
-      const binMin = Array.from({ length: BINS }, () => [Infinity, Infinity, Infinity]);
-      const binMax = Array.from({ length: BINS }, () => [-Infinity, -Infinity, -Infinity]);
-      const scale = BINS / span;
-
-      for (let i = start; i < start + count; i++) {
-        const t = tris[order[i]];
-        let b = Math.floor((t.centroid[axis] - cMin[axis]) * scale);
-        if (b >= BINS) b = BINS - 1;
-        if (b < 0) b = 0;
-        binCount[b]++;
-        for (let a = 0; a < 3; a++) {
-          if (t.min[a] < binMin[b][a]) binMin[b][a] = t.min[a];
-          if (t.max[a] > binMax[b][a]) binMax[b][a] = t.max[a];
-        }
-      }
-
-      const leftArea = new Float32Array(BINS - 1);
-      const leftCount = new Int32Array(BINS - 1);
-      const curMin = [Infinity, Infinity, Infinity];
-      const curMax = [-Infinity, -Infinity, -Infinity];
-      let sum = 0;
-      for (let i = 0; i < BINS - 1; i++) {
-        sum += binCount[i];
-        leftCount[i] = sum;
-        for (let a = 0; a < 3; a++) {
-          if (binMin[i][a] < curMin[a]) curMin[a] = binMin[i][a];
-          if (binMax[i][a] > curMax[a]) curMax[a] = binMax[i][a];
-        }
-        const e0 = curMax[0] - curMin[0], e1 = curMax[1] - curMin[1], e2 = curMax[2] - curMin[2];
-        leftArea[i] = sum > 0 ? (e0 * e1 + e1 * e2 + e2 * e0) : 0;
-      }
-
-      curMin[0] = curMin[1] = curMin[2] = Infinity;
-      curMax[0] = curMax[1] = curMax[2] = -Infinity;
-      sum = 0;
-      for (let i = BINS - 1; i > 0; i--) {
-        sum += binCount[i];
-        for (let a = 0; a < 3; a++) {
-          if (binMin[i][a] < curMin[a]) curMin[a] = binMin[i][a];
-          if (binMax[i][a] > curMax[a]) curMax[a] = binMax[i][a];
-        }
-        const e0 = curMax[0] - curMin[0], e1 = curMax[1] - curMin[1], e2 = curMax[2] - curMin[2];
-        const rArea = sum > 0 ? (e0 * e1 + e1 * e2 + e2 * e0) : 0;
-        const cost = leftCount[i - 1] * leftArea[i - 1] + sum * rArea;
-        if (leftCount[i - 1] > 0 && sum > 0 && cost < bestCost) {
-          bestCost = cost;
-          bestAxis = axis;
-          bestSplit = cMin[axis] + (i * span) / BINS;
-        }
-      }
-    }
-
-    if (bestAxis < 0 || bestCost >= leafCost) {
-      return nodeIdx;
-    }
-
-    // Partition in-place
-    let i = start;
-    let j = start + count - 1;
-    while (i <= j) {
-      if (tris[order[i]].centroid[bestAxis] < bestSplit) {
-        i++;
-      } else {
-        const tmp = order[i];
-        order[i] = order[j];
-        order[j] = tmp;
-        j--;
-      }
-    }
-    const leftN = i - start;
-    if (leftN === 0 || leftN === count) {
-      return nodeIdx;
-    }
-
-    const leftIdx = buildNode(start, leftN);
-    buildNode(i, count - leftN);
-    nodes[nodeIdx].leftOrFirst = leftIdx;
-    nodes[nodeIdx].count = 0; // interior node
-    return nodeIdx;
-  }
-
-  buildNode(0, n);
-  const orderedTris = new Array(n);
-  for (let i = 0; i < n; i++) orderedTris[i] = tris[order[i]];
-  return {
-    nodes,
-    tris: orderedTris,
-    rootMin: nodes[0].min,
-    rootMax: nodes[0].max,
-  };
+  if (nodes.length > 0) calcSubtree(0);
+  return rightOf;
 }
 
-// Flat GPU storage layout inside `array<vec4<f32>>`:
-// [0] Header: (instanceCount, instancesOffset, nodesOffset, trisOffset) as bitcast<u32>
-// Instances (each = 9 vec4s = 36 floats):
-//   +0..2: object_to_world rows 0..2 (each vec4)
-//   +3..5: world_to_object rows 0..2 (each vec4)
-//   +6:    (aabbMin.xyz, bitcast<f32>(customIndex))
-//   +7:    (aabbMax.xyz, bitcast<f32>(mask))
-//   +8:    (bitcast<f32>(nodeOffset), bitcast<f32>(triOffset), bitcast<f32>(flags), 0)
-// BVH Nodes (each = 2 vec4s = 8 floats):
-//   +0: (min.xyz, bitcast<f32>(leftOrFirst))
-//   +1: (max.xyz, bitcast<f32>(count))  // count==0 => interior (left=leftOrFirst, right=leftOrFirst+1? Wait: DFS left=idx+1, right=saved!)
-// Wait: in DFS pre-order, left child is ALWAYS nodeIdx + 1, so we store rightChild in leftOrFirst!
-// Let's fix that cleanly during packing!
+function packInstance(views, layout, inst, index) {
+  const { f32, u32 } = views;
+  const { instOffset, blasMap, blasNodeOffsets, blasTriOffsets } = layout;
+  const bIdx = blasMap.get(inst.blas);
+  const bvh = inst.blas._bvh;
+  const o2w = inst.transform && inst.transform.length === 12 ? inst.transform : IDENTITY_3X4;
+  const w2o = invert3x4(o2w);
+  const wBox = bvh ? transformAABB(bvh.rootMin, bvh.rootMax, o2w) : { min: [0, 0, 0], max: [0, 0, 0] };
 
-function packTlasToBuffer(tlas, instances) {
-  // Collect unique BLASes referenced by instances
+  const base = (instOffset + index * 9) * 4;
+  for (let k = 0; k < 12; k++) f32[base + k] = o2w[k];
+  for (let k = 0; k < 12; k++) f32[base + 12 + k] = w2o[k];
+  f32[base + 24] = wBox.min[0];
+  f32[base + 25] = wBox.min[1];
+  f32[base + 26] = wBox.min[2];
+  u32[base + 27] = (inst.customIndex || 0) >>> 0;
+  f32[base + 28] = wBox.max[0];
+  f32[base + 29] = wBox.max[1];
+  f32[base + 30] = wBox.max[2];
+  u32[base + 31] = (inst.mask !== undefined ? inst.mask : 0xff) >>> 0;
+  u32[base + 32] = blasNodeOffsets[bIdx] >>> 0;
+  u32[base + 33] = blasTriOffsets[bIdx] >>> 0;
+  u32[base + 34] = (inst.flags || 0) >>> 0;
+  u32[base + 35] = 0;
+}
+
+function packBlasData(views, offsets, bvh) {
+  const { f32, u32 } = views;
+  const { nodesOffset, trisOffset, nOff, tOff } = offsets;
+  const nodes = bvh.nodes;
+  const rightOf = computeRightChildren(nodes);
+
+  for (let ni = 0; ni < nodes.length; ni++) {
+    const nd = nodes[ni];
+    const base = (nodesOffset + (nOff + ni) * 2) * 4;
+    f32[base + 0] = nd.min[0];
+    f32[base + 1] = nd.min[1];
+    f32[base + 2] = nd.min[2];
+    u32[base + 3] = (nd.count > 0 ? nd.leftOrFirst : rightOf[ni]) >>> 0;
+    f32[base + 4] = nd.max[0];
+    f32[base + 5] = nd.max[1];
+    f32[base + 6] = nd.max[2];
+    u32[base + 7] = nd.count >>> 0;
+  }
+
+  const tris = bvh.tris;
+  for (let ti = 0; ti < tris.length; ti++) {
+    const tr = tris[ti];
+    const base = (trisOffset + (tOff + ti) * 3) * 4;
+    f32[base + 0] = tr.v0[0];
+    f32[base + 1] = tr.v0[1];
+    f32[base + 2] = tr.v0[2];
+    u32[base + 3] = tr.primIdx >>> 0;
+    f32[base + 4] = tr.e1[0];
+    f32[base + 5] = tr.e1[1];
+    f32[base + 6] = tr.e1[2];
+    u32[base + 7] = tr.geomIdx >>> 0;
+    f32[base + 8] = tr.e2[0];
+    f32[base + 9] = tr.e2[1];
+    f32[base + 10] = tr.e2[2];
+    u32[base + 11] = 0;
+  }
+}
+
+function packTlasToBuffer(_tlas, instances) {
   const blasMap = new Map();
   const blasList = [];
   for (const inst of instances) {
@@ -249,110 +321,29 @@ function packTlasToBuffer(tlas, instances) {
   }
 
   const instCount = instances.length;
-  const instOffset = 1; // in vec4 units
+  const instOffset = 1;
   const nodesOffset = instOffset + instCount * 9;
   const trisOffset = nodesOffset + totalNodes * 2;
-  const totalVec4 = Math.max(4, trisOffset + totalTris * 3);
+  const ab = new ArrayBuffer(Math.max(4, trisOffset + totalTris * 3) * 16);
+  const views = { f32: new Float32Array(ab), u32: new Uint32Array(ab) };
 
-  const ab = new ArrayBuffer(totalVec4 * 16);
-  const f32 = new Float32Array(ab);
-  const u32 = new Uint32Array(ab);
+  views.u32[0] = instCount;
+  views.u32[1] = instOffset;
+  views.u32[2] = nodesOffset;
+  views.u32[3] = trisOffset;
 
-  // Header
-  u32[0] = instCount;
-  u32[1] = instOffset;
-  u32[2] = nodesOffset;
-  u32[3] = trisOffset;
+  const layout = { instOffset, blasMap, blasNodeOffsets, blasTriOffsets };
+  for (let i = 0; i < instCount; i++) packInstance(views, layout, instances[i], i);
 
-  // Pack instances
-  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
-  for (let i = 0; i < instCount; i++) {
-    const inst = instances[i];
-    const bIdx = blasMap.get(inst.blas);
-    const bvh = inst.blas._bvh;
-    const o2w = inst.transform && inst.transform.length === 12 ? inst.transform : identity;
-    const w2o = invert3x4(o2w);
-    const wBox = bvh
-      ? transformAABB(bvh.rootMin, bvh.rootMax, o2w)
-      : { min: [0, 0, 0], max: [0, 0, 0] };
-
-    const base = (instOffset + i * 9) * 4;
-    for (let k = 0; k < 12; k++) f32[base + k] = o2w[k];
-    for (let k = 0; k < 12; k++) f32[base + 12 + k] = w2o[k];
-    f32[base + 24] = wBox.min[0];
-    f32[base + 25] = wBox.min[1];
-    f32[base + 26] = wBox.min[2];
-    u32[base + 27] = (inst.customIndex || 0) >>> 0;
-    f32[base + 28] = wBox.max[0];
-    f32[base + 29] = wBox.max[1];
-    f32[base + 30] = wBox.max[2];
-    u32[base + 31] = (inst.mask !== undefined ? inst.mask : 0xff) >>> 0;
-    u32[base + 32] = blasNodeOffsets[bIdx] >>> 0;
-    u32[base + 33] = blasTriOffsets[bIdx] >>> 0;
-    u32[base + 34] = (inst.flags || 0) >>> 0;
-    u32[base + 35] = 0;
-  }
-
-  // Pack BVH nodes & triangles
   for (let bi = 0; bi < blasList.length; bi++) {
     const bvh = blasList[bi]._bvh;
-    const nOff = blasNodeOffsets[bi];
-    const tOff = blasTriOffsets[bi];
     if (!bvh) continue;
-
-    // In buildBlasBVH, DFS emitted: nodeIdx, then left subtree at nodeIdx+1, then right subtree.
-    // Let's recover right child index cleanly by tracking subtree sizes!
-    const nodes = bvh.nodes;
-    const rightOf = new Int32Array(nodes.length);
-    function calcSubtree(idx) {
-      const nd = nodes[idx];
-      if (nd.count > 0) return 1;
-      const leftIdx = idx + 1;
-      const leftSize = calcSubtree(leftIdx);
-      const rightIdx = leftIdx + leftSize;
-      rightOf[idx] = rightIdx;
-      const rightSize = calcSubtree(rightIdx);
-      return 1 + leftSize + rightSize;
-    }
-    if (nodes.length > 0) calcSubtree(0);
-
-    for (let ni = 0; ni < nodes.length; ni++) {
-      const nd = nodes[ni];
-      const base = (nodesOffset + (nOff + ni) * 2) * 4;
-      f32[base + 0] = nd.min[0];
-      f32[base + 1] = nd.min[1];
-      f32[base + 2] = nd.min[2];
-      u32[base + 3] = (nd.count > 0 ? nd.leftOrFirst : rightOf[ni]) >>> 0;
-      f32[base + 4] = nd.max[0];
-      f32[base + 5] = nd.max[1];
-      f32[base + 6] = nd.max[2];
-      u32[base + 7] = nd.count >>> 0;
-    }
-
-    const tris = bvh.tris;
-    for (let ti = 0; ti < tris.length; ti++) {
-      const tr = tris[ti];
-      const base = (trisOffset + (tOff + ti) * 3) * 4;
-      f32[base + 0] = tr.v0[0];
-      f32[base + 1] = tr.v0[1];
-      f32[base + 2] = tr.v0[2];
-      u32[base + 3] = tr.primIdx >>> 0;
-      f32[base + 4] = tr.e1[0];
-      f32[base + 5] = tr.e1[1];
-      f32[base + 6] = tr.e1[2];
-      u32[base + 7] = tr.geomIdx >>> 0;
-      f32[base + 8] = tr.e2[0];
-      f32[base + 9] = tr.e2[1];
-      f32[base + 10] = tr.e2[2];
-      u32[base + 11] = 0;
-    }
+    packBlasData(views, { nodesOffset, trisOffset, nOff: blasNodeOffsets[bi], tOff: blasTriOffsets[bi] }, bvh);
   }
-
   return new Uint8Array(ab);
 }
 
-// WGSL Software BVH Ray Query Runtime (exact match to Magma DXR 1.1 WGSL API)
-function buildWgslRuntime(sceneVarName) {
+function wgslHeaderStructs() {
   return `
 struct RayDesc {
 flags: u32,
@@ -399,91 +390,11 @@ fn rayQueryInitialize(rq: ptr<function, ray_query>, _as_unused: u32, desc: RayDe
 (*rq).committed.kind = 0u;
 (*rq).committed.t = desc.tmax;
 (*rq).done = false;
+}`;
 }
 
-fn rayQueryProceed(rq: ptr<function, ray_query>) -> bool {
-if ((*rq).done) {
-  return false;
-}
-(*rq).done = true;
-
-let hdr = ${sceneVarName}[0];
-let instCount = bitcast<u32>(hdr.x);
-let instOffset = bitcast<u32>(hdr.y);
-let nodesOffset = bitcast<u32>(hdr.z);
-let trisOffset = bitcast<u32>(hdr.w);
-
-let wOrig = (*rq).desc.origin;
-let wDir = (*rq).desc.dir;
-let wInvDir = 1.0 / select(wDir, vec3<f32>(1e-12), abs(wDir) < vec3<f32>(1e-12));
-let tmin = (*rq).desc.tmin;
-var bestT = (*rq).desc.tmax;
-let acceptFirst = ((*rq).desc.flags & 4u) != 0u;
-let cullMask = (*rq).desc.cull_mask;
-
-var hitKind = 0u;
-var hitInst = 0u;
-var hitCustom = 0u;
-var hitGeom = 0u;
-var hitPrim = 0u;
-var hitBary = vec2<f32>(0.0, 0.0);
-var hitFront = true;
-var hitO2W = mat4x3<f32>();
-var hitW2O = mat4x3<f32>();
-
-for (var ii: u32 = 0u; ii < instCount; ii++) {
-  let ib = instOffset + ii * 9u;
-  let minCustom = ${sceneVarName}[ib + 6u];
-  let maxMask = ${sceneVarName}[ib + 7u];
-  let instMask = bitcast<u32>(maxMask.w);
-  if ((instMask & cullMask) == 0u) { continue; }
-
-  if (_magma_aabb_hit(minCustom.xyz, maxMask.xyz, wOrig, wInvDir, tmin, bestT) > bestT) {
-    continue;
-  }
-
-  let w2o0 = ${sceneVarName}[ib + 3u];
-  let w2o1 = ${sceneVarName}[ib + 4u];
-  let w2o2 = ${sceneVarName}[ib + 5u];
-  let lOrig = vec3<f32>(
-    dot(w2o0.xyz, wOrig) + w2o0.w,
-    dot(w2o1.xyz, wOrig) + w2o1.w,
-    dot(w2o2.xyz, wOrig) + w2o2.w
-  );
-  let lDir = vec3<f32>(
-    dot(w2o0.xyz, wDir),
-    dot(w2o1.xyz, wDir),
-    dot(w2o2.xyz, wDir)
-  );
-  let lInvDir = 1.0 / select(lDir, vec3<f32>(1e-12), abs(lDir) < vec3<f32>(1e-12));
-
-  let instMeta = ${sceneVarName}[ib + 8u];
-  let bvhBase = bitcast<u32>(instMeta.x);
-  let triBase = bitcast<u32>(instMeta.y);
-
-  var stack: array<u32, 48>;
-  var stackT: array<f32, 48>;
-  var sp: i32 = 0;
-  let rootB = nodesOffset + bvhBase * 2u;
-  let rootT = _magma_aabb_hit(${sceneVarName}[rootB].xyz, ${sceneVarName}[rootB + 1u].xyz, lOrig, lInvDir, tmin, bestT);
-  if (rootT <= bestT) {
-    stack[0] = 0u;
-    stackT[0] = rootT;
-    sp = 1;
-  }
-
-  while (sp > 0) {
-    sp -= 1;
-    if (stackT[sp] > bestT) {
-      continue;
-    }
-    let nIdx = stack[sp];
-    let nb = nodesOffset + (bvhBase + nIdx) * 2u;
-    let n0 = ${sceneVarName}[nb];
-    let n1 = ${sceneVarName}[nb + 1u];
-
-    let triCount = bitcast<u32>(n1.w);
-    if (triCount > 0u) {
+function wgslLeafLoop(sceneVarName) {
+  return `
       let firstTri = bitcast<u32>(n0.w);
       for (var ti: u32 = 0u; ti < triCount; ti++) {
         let tb = trisOffset + (triBase + firstTri + ti) * 3u;
@@ -526,16 +437,14 @@ for (var ii: u32 = 0u; ii < instCount; ii++) {
             vec3<f32>(w2o0.z, w2o1.z, w2o2.z),
             vec3<f32>(w2o0.w, w2o1.w, w2o2.w)
           );
-          if (acceptFirst) {
-            sp = 0;
-            break;
-          }
+          if (acceptFirst) { sp = 0; break; }
         }
       }
-      if (acceptFirst && hitKind != 0u) {
-        break;
-      }
-    } else {
+      if (acceptFirst && hitKind != 0u) { break; }`;
+}
+
+function wgslInteriorBranch(sceneVarName) {
+  return `
       let leftChild = nIdx + 1u;
       let rightChild = bitcast<u32>(n0.w);
       let lb = nodesOffset + (bvhBase + leftChild) * 2u;
@@ -546,7 +455,6 @@ for (var ii: u32 = 0u; ii < instCount; ii++) {
       let hitR = tR <= bestT;
       if (hitL && hitR) {
         if (sp < 46) {
-          // Push farther child first so closer child is popped first (front-to-back)
           if (tL <= tR) {
             stack[sp] = rightChild; stackT[sp] = tR; sp += 1;
             stack[sp] = leftChild;  stackT[sp] = tL; sp += 1;
@@ -556,21 +464,14 @@ for (var ii: u32 = 0u; ii < instCount; ii++) {
           }
         }
       } else if (hitL) {
-        if (sp < 47) {
-          stack[sp] = leftChild; stackT[sp] = tL; sp += 1;
-        }
+        if (sp < 47) { stack[sp] = leftChild; stackT[sp] = tL; sp += 1; }
       } else if (hitR) {
-        if (sp < 47) {
-          stack[sp] = rightChild; stackT[sp] = tR; sp += 1;
-        }
-      }
-    }
-  }
-  if (acceptFirst && hitKind != 0u) {
-    break;
-  }
+        if (sp < 47) { stack[sp] = rightChild; stackT[sp] = tR; sp += 1; }
+      }`;
 }
 
+function wgslCommitTail() {
+  return `
 (*rq).committed.kind = hitKind;
 if (hitKind != 0u) {
   (*rq).committed.t = bestT;
@@ -595,11 +496,87 @@ fn rayQueryGetCandidateIntersection(rq: ptr<function, ray_query>) -> RayIntersec
 `;
 }
 
+function wgslProceedFn(sceneVarName) {
+  return `
+fn rayQueryProceed(rq: ptr<function, ray_query>) -> bool {
+if ((*rq).done) { return false; }
+(*rq).done = true;
+
+let hdr = ${sceneVarName}[0];
+let instCount = bitcast<u32>(hdr.x);
+let instOffset = bitcast<u32>(hdr.y);
+let nodesOffset = bitcast<u32>(hdr.z);
+let trisOffset = bitcast<u32>(hdr.w);
+
+let wOrig = (*rq).desc.origin;
+let wDir = (*rq).desc.dir;
+let wInvDir = 1.0 / select(wDir, vec3<f32>(1e-12), abs(wDir) < vec3<f32>(1e-12));
+let tmin = (*rq).desc.tmin;
+var bestT = (*rq).desc.tmax;
+let acceptFirst = ((*rq).desc.flags & 4u) != 0u;
+let cullMask = (*rq).desc.cull_mask;
+
+var hitKind = 0u;
+var hitInst = 0u;
+var hitCustom = 0u;
+var hitGeom = 0u;
+var hitPrim = 0u;
+var hitBary = vec2<f32>(0.0, 0.0);
+var hitFront = true;
+var hitO2W = mat4x3<f32>();
+var hitW2O = mat4x3<f32>();
+
+for (var ii: u32 = 0u; ii < instCount; ii++) {
+  let ib = instOffset + ii * 9u;
+  let minCustom = ${sceneVarName}[ib + 6u];
+  let maxMask = ${sceneVarName}[ib + 7u];
+  let instMask = bitcast<u32>(maxMask.w);
+  if ((instMask & cullMask) == 0u) { continue; }
+  if (_magma_aabb_hit(minCustom.xyz, maxMask.xyz, wOrig, wInvDir, tmin, bestT) > bestT) { continue; }
+
+  let w2o0 = ${sceneVarName}[ib + 3u];
+  let w2o1 = ${sceneVarName}[ib + 4u];
+  let w2o2 = ${sceneVarName}[ib + 5u];
+  let lOrig = vec3<f32>(dot(w2o0.xyz, wOrig) + w2o0.w, dot(w2o1.xyz, wOrig) + w2o1.w, dot(w2o2.xyz, wOrig) + w2o2.w);
+  let lDir = vec3<f32>(dot(w2o0.xyz, wDir), dot(w2o1.xyz, wDir), dot(w2o2.xyz, wDir));
+  let lInvDir = 1.0 / select(lDir, vec3<f32>(1e-12), abs(lDir) < vec3<f32>(1e-12));
+
+  let instMeta = ${sceneVarName}[ib + 8u];
+  let bvhBase = bitcast<u32>(instMeta.x);
+  let triBase = bitcast<u32>(instMeta.y);
+
+  var stack: array<u32, 48>;
+  var stackT: array<f32, 48>;
+  var sp: i32 = 0;
+  let rootB = nodesOffset + bvhBase * 2u;
+  let rootT = _magma_aabb_hit(${sceneVarName}[rootB].xyz, ${sceneVarName}[rootB + 1u].xyz, lOrig, lInvDir, tmin, bestT);
+  if (rootT <= bestT) { stack[0] = 0u; stackT[0] = rootT; sp = 1; }
+
+  while (sp > 0) {
+    sp -= 1;
+    if (stackT[sp] > bestT) { continue; }
+    let nIdx = stack[sp];
+    let nb = nodesOffset + (bvhBase + nIdx) * 2u;
+    let n0 = ${sceneVarName}[nb];
+    let n1 = ${sceneVarName}[nb + 1u];
+    let triCount = bitcast<u32>(n1.w);
+    if (triCount > 0u) {${wgslLeafLoop(sceneVarName)}
+    } else {${wgslInteriorBranch(sceneVarName)}
+    }
+  }
+  if (acceptFirst && hitKind != 0u) { break; }
+}${wgslCommitTail()}`;
+}
+
+function buildWgslRuntime(sceneVarName) {
+  return `${wgslHeaderStructs()}\n${wgslProceedFn(sceneVarName)}`;
+}
+
 function transpileWgsl(code) {
   if (!/\benable\s+magma_ray_query\s*;/.test(code)) {
     return code;
   }
-  let out = code.replace(/\benable\s+magma_ray_query\s*;/g, "// [magma-rt-shim] software BVH");
+  let out = code.replace(/\benable\s+magma_ray_query\s*;/g, "");
   let sceneVar = "_magma_scene";
   out = out.replace(
     /(@group\([^)]+\)\s*@binding\([^)]+\)\s*)var\s+(\w+)\s*:\s*acceleration_structure\s*;/g,
@@ -608,27 +585,25 @@ function transpileWgsl(code) {
       return `${attrs}var<storage, read> ${name}: array<vec4<f32>>;`;
     }
   );
-  // Replace `rayQueryInitialize(&rq, scene, desc)` -> `rayQueryInitialize(&rq, 0u, desc)`
   const callRe = new RegExp(`rayQueryInitialize\\s*\\(([^,]+),\\s*${sceneVar}\\s*,`, "g");
   out = out.replace(callRe, "rayQueryInitialize($1, 0u,");
-  return buildWgslRuntime(sceneVar) + "\n" + out;
+  return `${buildWgslRuntime(sceneVar)}\n${out}`;
 }
 
-function installMagmaRayQueryShim(device, options = {}) {
-  const force = !!options.forceSoftware;
-  const hasNative = !force && device.features && device.features.has("ray-query");
-  if (hasNative) {
-    return { mode: "hardware", device };
-  }
+const RAY_QUERY_FEATURE_NAME = "ray-query";
+const ACCELERATION_STRUCTURE_INPUT = 0x0800;
 
+const AS_INPUT_FLAG = 0x0800;
+
+function ensureBufferUsageFlag() {
   if (typeof GPUBufferUsage !== "undefined" && GPUBufferUsage.ACCELERATION_STRUCTURE_INPUT === undefined) {
     try {
       Object.defineProperty(GPUBufferUsage, "ACCELERATION_STRUCTURE_INPUT", { value: AS_INPUT_FLAG });
     } catch (_) {}
   }
+}
 
-  const cpuBufferCopies = new WeakMap();
-
+function patchBufferMirror(device, cpuBufferCopies) {
   const origCreateBuffer = device.createBuffer.bind(device);
   device.createBuffer = function (desc) {
     const hasAsFlag = (desc.usage & AS_INPUT_FLAG) !== 0;
@@ -636,9 +611,7 @@ function installMagmaRayQueryShim(device, options = {}) {
       ? { ...desc, usage: (desc.usage & ~AS_INPUT_FLAG) | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }
       : desc;
     const buf = origCreateBuffer(cleanDesc);
-    if (hasAsFlag) {
-      cpuBufferCopies.set(buf, new Uint8Array(desc.size));
-    }
+    if (hasAsFlag) cpuBufferCopies.set(buf, new Uint8Array(desc.size));
     return buf;
   };
 
@@ -647,14 +620,20 @@ function installMagmaRayQueryShim(device, options = {}) {
     const mirror = cpuBufferCopies.get(buf);
     if (mirror) {
       const srcBytes = ArrayBuffer.isView(data)
-        ? new Uint8Array(data.buffer, data.byteOffset + dataOffset * data.BYTES_PER_ELEMENT,
-            size !== undefined ? size * data.BYTES_PER_ELEMENT : data.byteLength - dataOffset * data.BYTES_PER_ELEMENT)
+        ? new Uint8Array(
+            data.buffer,
+            data.byteOffset + dataOffset * data.BYTES_PER_ELEMENT,
+            size !== undefined ? size * data.BYTES_PER_ELEMENT : data.byteLength - dataOffset * data.BYTES_PER_ELEMENT
+          )
         : new Uint8Array(data, dataOffset, size !== undefined ? size : data.byteLength - dataOffset);
       mirror.set(srcBytes, bufferOffset);
     }
     return origWriteBuffer(buf, bufferOffset, data, dataOffset, size);
   };
+  return { origCreateBuffer, origWriteBuffer };
+}
 
+function patchAccelerationConstructors(device, origCreateBuffer, options) {
   device.createBlas = function (desc) {
     return {
       _isSoftBlas: true,
@@ -666,10 +645,7 @@ function installMagmaRayQueryShim(device, options = {}) {
   };
 
   device.createTlas = function (desc) {
-    const initialSize = Math.max(
-      options.tlasBufferBytes || (4 * 1024 * 1024),
-      (1 + (desc.maxInstances || 1) * 9) * 16
-    );
+    const initialSize = Math.max(options.tlasBufferBytes || 4 * 1024 * 1024, (1 + (desc.maxInstances || 1) * 9) * 16);
     const gpuBuf = origCreateBuffer({
       label: (desc.label || "softTlas") + "_buf",
       size: initialSize,
@@ -689,31 +665,27 @@ function installMagmaRayQueryShim(device, options = {}) {
       },
     };
   };
+}
 
+function patchBindingAndShaderMethods(device) {
   const origCreateBGL = device.createBindGroupLayout.bind(device);
   device.createBindGroupLayout = function (desc) {
     const entries = desc.entries.map((e) => {
-      if (e.accelerationStructure !== undefined) {
-        const copy = { ...e };
-        delete copy.accelerationStructure;
-        copy.buffer = { type: "read-only-storage" };
-        return copy;
-      }
-      return e;
+      if (e.accelerationStructure === undefined) return e;
+      const copy = { ...e };
+      delete copy.accelerationStructure;
+      copy.buffer = { type: "read-only-storage" };
+      return copy;
     });
     return origCreateBGL({ ...desc, entries });
   };
 
   const origCreateBG = device.createBindGroup.bind(device);
   device.createBindGroup = function (desc) {
-    const entries = desc.entries.map((e) => {
-      if (e.resource && e.resource._isSoftTlas) {
-        return { binding: e.binding, resource: { buffer: e.resource._gpuBuffer } };
-      }
-      return e;
-    });
+    const entries = desc.entries.map((e) =>
+      e.resource && e.resource._isSoftTlas ? { binding: e.binding, resource: { buffer: e.resource._gpuBuffer } } : e
+    );
     const bg = origCreateBG({ ...desc, entries });
-    // Track soft TLAS references in case TLAS buffer grows dynamically
     bg._softBgDesc = desc;
     return bg;
   };
@@ -722,7 +694,43 @@ function installMagmaRayQueryShim(device, options = {}) {
   device.createShaderModule = function (desc) {
     return origCreateShaderModule({ ...desc, code: transpileWgsl(desc.code) });
   };
+}
 
+function appendGeometryTriangles(tris, geometry, geomIdx, cpuBufferCopies) {
+  const vBytes = cpuBufferCopies.get(geometry.vertexBuffer);
+  if (!vBytes) return;
+  const vView = new DataView(vBytes.buffer, vBytes.byteOffset, vBytes.byteLength);
+  const vOff = geometry.vertexOffset || 0;
+  const vStride = geometry.vertexStride || 12;
+  const readVert = (vi) => {
+    const o = vOff + vi * vStride;
+    return [vView.getFloat32(o + 0, true), vView.getFloat32(o + 4, true), vView.getFloat32(o + 8, true)];
+  };
+
+  if (geometry.indexBuffer && geometry.indexCount > 0) {
+    const iBytes = cpuBufferCopies.get(geometry.indexBuffer);
+    if (!iBytes) return;
+    const iView = new DataView(iBytes.buffer, iBytes.byteOffset, iBytes.byteLength);
+    const iOff = geometry.indexOffset || 0;
+    const is16 = geometry.indexFormat === "uint16";
+    const triCount = Math.floor(geometry.indexCount / 3);
+    for (let p = 0; p < triCount; p++) {
+      const i0 = is16 ? iView.getUint16(iOff + (p * 3 + 0) * 2, true) : iView.getUint32(iOff + (p * 3 + 0) * 4, true);
+      const i1 = is16 ? iView.getUint16(iOff + (p * 3 + 1) * 2, true) : iView.getUint32(iOff + (p * 3 + 1) * 4, true);
+      const i2 = is16 ? iView.getUint16(iOff + (p * 3 + 2) * 2, true) : iView.getUint32(iOff + (p * 3 + 2) * 4, true);
+      pushTri(tris, { a: readVert(i0), b: readVert(i1), c: readVert(i2), primIdx: p, geomIdx });
+    }
+    return;
+  }
+
+  const triCount = Math.floor(geometry.vertexCount / 3);
+  for (let p = 0; p < triCount; p++) {
+    pushTri(tris, { a: readVert(p * 3), b: readVert(p * 3 + 1), c: readVert(p * 3 + 2), primIdx: p, geomIdx });
+  }
+}
+
+function patchCommandEncoder(device, hooks) {
+  const { cpuBufferCopies, origCreateBuffer, origWriteBuffer } = hooks;
   const origCreateEncoder = device.createCommandEncoder.bind(device);
   device.createCommandEncoder = function (desc) {
     const enc = origCreateEncoder(desc);
@@ -730,49 +738,13 @@ function installMagmaRayQueryShim(device, options = {}) {
       for (const entry of blasBuilds) {
         const tris = [];
         for (let gi = 0; gi < entry.geometries.length; gi++) {
-          const g = entry.geometries[gi];
-          const vBytes = cpuBufferCopies.get(g.vertexBuffer);
-          if (!vBytes) continue;
-          const vView = new DataView(vBytes.buffer, vBytes.byteOffset, vBytes.byteLength);
-          const vOff = g.vertexOffset || 0;
-          const vStride = g.vertexStride || 12;
-
-          const readVert = (vi) => {
-            const o = vOff + vi * vStride;
-            return [
-              vView.getFloat32(o + 0, true),
-              vView.getFloat32(o + 4, true),
-              vView.getFloat32(o + 8, true),
-            ];
-          };
-
-          if (g.indexBuffer && g.indexCount > 0) {
-            const iBytes = cpuBufferCopies.get(g.indexBuffer);
-            if (!iBytes) continue;
-            const iView = new DataView(iBytes.buffer, iBytes.byteOffset, iBytes.byteLength);
-            const iOff = g.indexOffset || 0;
-            const is16 = g.indexFormat === "uint16";
-            const triCount = Math.floor(g.indexCount / 3);
-            for (let p = 0; p < triCount; p++) {
-              const i0 = is16 ? iView.getUint16(iOff + (p * 3 + 0) * 2, true) : iView.getUint32(iOff + (p * 3 + 0) * 4, true);
-              const i1 = is16 ? iView.getUint16(iOff + (p * 3 + 1) * 2, true) : iView.getUint32(iOff + (p * 3 + 1) * 4, true);
-              const i2 = is16 ? iView.getUint16(iOff + (p * 3 + 2) * 2, true) : iView.getUint32(iOff + (p * 3 + 2) * 4, true);
-              pushTri(tris, readVert(i0), readVert(i1), readVert(i2), p, gi);
-            }
-          } else {
-            const triCount = Math.floor(g.vertexCount / 3);
-            for (let p = 0; p < triCount; p++) {
-              pushTri(tris, readVert(p * 3), readVert(p * 3 + 1), readVert(p * 3 + 2), p, gi);
-            }
-          }
+          appendGeometryTriangles(tris, entry.geometries[gi], gi, cpuBufferCopies);
         }
         entry.blas._bvh = buildBlasBVH(tris);
       }
-
       for (const entry of tlasBuilds) {
         const packed = packTlasToBuffer(entry.tlas, entry.instances);
         if (packed.byteLength > entry.tlas._capacity) {
-          // Reallocate larger buffer if needed (caller should recreate bind group or pre-size)
           entry.tlas._gpuBuffer.destroy();
           entry.tlas._capacity = Math.max(packed.byteLength, entry.tlas._capacity * 2);
           entry.tlas._gpuBuffer = origCreateBuffer({
@@ -786,24 +758,25 @@ function installMagmaRayQueryShim(device, options = {}) {
     };
     return enc;
   };
+}
 
+function installMagmaRayQueryShim(device, options = {}) {
+  const hasNative = !options.forceSoftware && device.features && device.features.has("ray-query");
+  if (hasNative) return { mode: "hardware", device };
+
+  ensureBufferUsageFlag();
+  const cpuBufferCopies = new WeakMap();
+  const { origCreateBuffer, origWriteBuffer } = patchBufferMirror(device, cpuBufferCopies);
+  patchAccelerationConstructors(device, origCreateBuffer, options);
+  patchBindingAndShaderMethods(device);
+  patchCommandEncoder(device, { cpuBufferCopies, origCreateBuffer, origWriteBuffer });
   return { mode: "software-bvh", device };
 }
 
-function pushTri(tris, a, b, c, primIdx, geomIdx) {
-  const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-  const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-  tris.push({
-    v0: a,
-    e1,
-    e2,
-    primIdx,
-    geomIdx,
-    min: [Math.min(a[0], b[0], c[0]), Math.min(a[1], b[1], c[1]), Math.min(a[2], b[2], c[2])],
-    max: [Math.max(a[0], b[0], c[0]), Math.max(a[1], b[1], c[1]), Math.max(a[2], b[2], c[2])],
-    centroid: [(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3],
-  });
-}
-
-export { installMagmaRayQueryShim, transpileWgsl };
+export {
+  RAY_QUERY_FEATURE_NAME,
+  ACCELERATION_STRUCTURE_INPUT,
+  installMagmaRayQueryShim,
+  transpileWgsl,
+};
 export default installMagmaRayQueryShim;

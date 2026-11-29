@@ -1,0 +1,16 @@
+{
+  "clean-code": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node C:\\projects\\clean-code\\hooks\\antigravity.mjs",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

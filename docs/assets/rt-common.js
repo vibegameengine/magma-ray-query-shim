@@ -1,35 +1,32 @@
-// Shared geometry builders, orbit camera, WebGPU + magma-ray-query-shim init, and blit helper.
-window.RTCommon = (function () {
-  "use strict";
-
+{
   function buildPlane(size, y = 0) {
     const s = size;
     return new Float32Array([
-      -s, y, -s,   s, y, -s,   s, y,  s,
-      -s, y, -s,   s, y,  s,  -s, y,  s,
+      -s, y, -s, s, y, -s, s, y, s,
+      -s, y, -s, s, y, s, -s, y, s,
     ]);
   }
 
   function buildQuad(a, b, c, d) {
     return [
-      a[0], a[1], a[2],  b[0], b[1], b[2],  c[0], c[1], c[2],
-      a[0], a[1], a[2],  c[0], c[1], c[2],  d[0], d[1], d[2],
+      a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2],
+      a[0], a[1], a[2], c[0], c[1], c[2], d[0], d[1], d[2],
     ];
   }
 
   function buildBox(sx, sy = sx, sz = sx) {
     const hx = sx * 0.5, hy = sy * 0.5, hz = sz * 0.5;
     const v = [
-      [-hx, -hy, -hz], [ hx, -hy, -hz], [ hx,  hy, -hz], [-hx,  hy, -hz],
-      [-hx, -hy,  hz], [ hx, -hy,  hz], [ hx,  hy,  hz], [-hx,  hy,  hz],
+      [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+      [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
     ];
     const faces = [
-      [0, 2, 1], [0, 3, 2], // -Z
-      [4, 5, 6], [4, 6, 7], // +Z
-      [0, 1, 5], [0, 5, 4], // -Y
-      [2, 3, 7], [2, 7, 6], // +Y
-      [0, 4, 7], [0, 7, 3], // -X
-      [1, 2, 6], [1, 6, 5], // +X
+      [0, 2, 1], [0, 3, 2],
+      [4, 5, 6], [4, 6, 7],
+      [0, 1, 5], [0, 5, 4],
+      [2, 3, 7], [2, 7, 6],
+      [0, 4, 7], [0, 7, 3],
+      [1, 2, 6], [1, 6, 5],
     ];
     const out = [];
     for (const [a, b, c] of faces) out.push(...v[a], ...v[b], ...v[c]);
@@ -95,10 +92,7 @@ window.RTCommon = (function () {
       const cu = Math.cos(u), su = Math.sin(u);
       const cv = Math.cos(v), sv = Math.sin(v);
       const r = majorR + minorR * cv;
-      return {
-        p: [r * cu, minorR * sv, r * su],
-        n: [cv * cu, sv, cv * su],
-      };
+      return { p: [r * cu, minorR * sv, r * su], n: [cv * cu, sv, cv * su] };
     };
     for (let i = 0; i < segU; i++) {
       const u0 = (i / segU) * Math.PI * 2;
@@ -141,9 +135,7 @@ window.RTCommon = (function () {
       const cx = verts[i * 9 + 6], cy = verts[i * 9 + 7], cz = verts[i * 9 + 8];
       const ux = bx - ax, uy = by - ay, uz = bz - az;
       const vx = cx - ax, vy = cy - ay, vz = cz - az;
-      const nx = uy * vz - uz * vy;
-      const ny = uz * vx - ux * vz;
-      const nz = ux * vy - uy * vx;
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
       const len = Math.hypot(nx, ny, nz) || 1;
       norms[i * 4 + 0] = nx / len;
       norms[i * 4 + 1] = ny / len;
@@ -162,9 +154,7 @@ window.RTCommon = (function () {
       const cx = verts[i * 9 + 6], cy = verts[i * 9 + 7], cz = verts[i * 9 + 8];
       const ux = bx - ax, uy = by - ay, uz = bz - az;
       const vx = cx - ax, vy = cy - ay, vz = cz - az;
-      const nx = uy * vz - uz * vy;
-      const ny = uz * vx - ux * vz;
-      const nz = ux * vy - uy * vx;
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
       const len = Math.hypot(nx, ny, nz) || 1;
       for (let v = 0; v < 3; v++) {
         norms[i * 12 + v * 4 + 0] = nx / len;
@@ -218,22 +208,11 @@ window.RTCommon = (function () {
     const vCount = verts.length / 3;
     const blas = device.createBlas({
       label,
-      geometries: [{
-        vertexFormat: "float32x3",
-        maxVertexCount: vCount,
-        maxPrimitiveCount: vCount / 3,
-        flags: 1,
-      }],
+      geometries: [{ vertexFormat: "float32x3", maxVertexCount: vCount, maxPrimitiveCount: vCount / 3, flags: 1 }],
     });
     const buildEntry = {
       blas,
-      geometries: [{
-        vertexBuffer: vb,
-        vertexStride: 12,
-        vertexCount: vCount,
-        vertexFormat: "float32x3",
-        flags: 1,
-      }],
+      geometries: [{ vertexBuffer: vb, vertexStride: 12, vertexCount: vCount, vertexFormat: "float32x3", flags: 1 }],
     };
     return { blas, buildEntry, triCount: vCount / 3 };
   }
@@ -303,11 +282,7 @@ window.RTCommon = (function () {
       dirty: true,
     };
     let lastX = 0, lastY = 0;
-    canvas.addEventListener("pointerdown", (e) => {
-      cam.dragging = true;
-      lastX = e.clientX;
-      lastY = e.clientY;
-    });
+    canvas.addEventListener("pointerdown", (e) => { cam.dragging = true; lastX = e.clientX; lastY = e.clientY; });
     window.addEventListener("pointerup", () => { cam.dragging = false; });
     window.addEventListener("pointermove", (e) => {
       if (!cam.dragging) return;
@@ -321,7 +296,6 @@ window.RTCommon = (function () {
       cam.dist = Math.max(cam.minDist, Math.min(cam.maxDist, cam.dist + e.deltaY * 0.005));
       cam.dirty = true;
     }, { passive: true });
-
     cam.getBasis = () => {
       const cx = cam.target[0] + Math.sin(cam.yaw) * Math.cos(cam.pitch) * cam.dist;
       const cy = cam.target[1] + Math.sin(cam.pitch) * cam.dist;
@@ -332,10 +306,7 @@ window.RTCommon = (function () {
       let rx = -fz, ry = 0, rz = fx;
       const rl = Math.hypot(rx, ry, rz) || 1;
       rx /= rl; ry /= rl; rz /= rl;
-      const ux = ry * fz - rz * fy;
-      const uy = rz * fx - rx * fz;
-      const uz = rx * fy - ry * fx;
-      return { pos: [cx, cy, cz], fwd: [fx, fy, fz], right: [rx, ry, rz], up: [ux, uy, uz] };
+      return { pos: [cx, cy, cz], fwd: [fx, fy, fz], right: [rx, ry, rz], up: [ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx] };
     };
     return cam;
   }
@@ -353,7 +324,7 @@ window.RTCommon = (function () {
     });
   }
 
-  return {
+  window.RTCommon = {
     buildPlane,
     buildQuad,
     buildBox,
@@ -369,4 +340,4 @@ window.RTCommon = (function () {
     createOrbitCamera,
     wireSoftwareToggle,
   };
-})();
+}

@@ -85,7 +85,6 @@ test("software BVH mode patches device, transpiles WGSL, and packs BLAS/TLAS", (
   assert.equal(ACCELERATION_STRUCTURE_INPUT, 0x0800);
   assert.equal(GPUBufferUsage.ACCELERATION_STRUCTURE_INPUT, 0x0800);
 
-  // Vertex buffer with 1 triangle
   const verts = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
   const vbuf = device.createBuffer({
     size: verts.byteLength,
@@ -102,10 +101,8 @@ test("software BVH mode patches device, transpiles WGSL, and packs BLAS/TLAS", (
     [{ tlas, instances: [{ blas, transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], customData: 42, mask: 0xff }] }]
   );
 
-  // Packed TLAS upload should have happened
   assert.ok(written.some((w) => w.buf === tlas._gpuBuffer && w.byteLength > 0));
 
-  // Bind group layout & bind group rewriting
   const bgl = device.createBindGroupLayout({
     entries: [{ binding: 0, visibility: 4, accelerationStructure: {} }],
   });
@@ -115,7 +112,6 @@ test("software BVH mode patches device, transpiles WGSL, and packs BLAS/TLAS", (
   device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: tlas }] });
   assert.equal(createdBgs[0].entries[0].resource.buffer, tlas._gpuBuffer);
 
-  // WGSL transpilation
   const wgsl = `
     enable magma_ray_query;
     @group(0) @binding(0) var myScene: acceleration_structure;
@@ -131,7 +127,6 @@ test("software BVH mode patches device, transpiles WGSL, and packs BLAS/TLAS", (
   assert.ok(outCode.includes("rayQueryInitialize(&rq, 0u,"));
   assert.ok(outCode.includes("struct RayIntersection"));
 
-  // Non-RT WGSL is untouched
   const plain = "@compute @workgroup_size(1) fn main() {}";
   assert.equal(transpileWgsl(plain), plain);
 });

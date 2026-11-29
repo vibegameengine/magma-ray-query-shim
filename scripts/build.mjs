@@ -3,24 +3,36 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const srcPath = path.join(root, "src", "index.js");
 const distDir = path.join(root, "dist");
+const sourceModules = ["bvh.js", "tlas.js", "wgsl.js", "index.js"];
+
+function stripModuleSyntax(code) {
+  return code
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
+    .replace(/^export\s+(const|function)\s+/gm, "$1 ")
+    .replace(/^export\s+\{[\s\S]*?\};\s*$/gm, "")
+    .replace(/^export\s+default\s+.*;\s*$/gm, "")
+    .trim();
+}
+
+const coreBody = sourceModules
+  .map((file) => stripModuleSyntax(fs.readFileSync(path.join(root, "src", file), "utf8")))
+  .join("\n\n");
 
 fs.mkdirSync(distDir, { recursive: true });
 
-const esmSrc = fs.readFileSync(srcPath, "utf8");
+const esmSrc = `${coreBody}
 
-// 1. ESM bundle
+export {
+  RAY_QUERY_FEATURE_NAME,
+  ACCELERATION_STRUCTURE_INPUT,
+  installMagmaRayQueryShim,
+  transpileWgsl,
+};
+export default installMagmaRayQueryShim;
+`;
 fs.writeFileSync(path.join(distDir, "index.mjs"), esmSrc, "utf8");
 
-// Strip ESM export keywords for CJS & IIFE targets
-const coreBody = esmSrc
-  .replace(/^export const /gm, "const ")
-  .replace(/^export \{[\s\S]*?\};\s*$/gm, "")
-  .replace(/^export default .*;\s*$/gm, "")
-  .trimEnd();
-
-// 2. CommonJS bundle
 const cjsSrc = `"use strict";
 
 ${coreBody}
@@ -35,13 +47,12 @@ module.exports = {
 `;
 fs.writeFileSync(path.join(distDir, "index.cjs"), cjsSrc, "utf8");
 
-// 3. Browser global IIFE bundle (drop-in <script> tag)
 const globalSrc = `(function (global) {
   "use strict";
 
 ${coreBody
   .split("\n")
-  .map((l) => (l.length ? "  " + l : l))
+  .map((line) => (line.length ? "  " + line : line))
   .join("\n")}
 
   global.installMagmaRayQueryShim = installMagmaRayQueryShim;
@@ -55,9 +66,8 @@ ${coreBody
 `;
 fs.writeFileSync(path.join(distDir, "magma-rt-shim.global.js"), globalSrc, "utf8");
 
-// 4. Copy global browser bundle into docs/assets/ for self-contained GitHub Pages
-const docsAssetsDir = path.join(root, "docs", "assets");
-fs.mkdirSync(docsAssetsDir, { recursive: true });
-fs.writeFileSync(path.join(docsAssetsDir, "magma-rt-shim.global.js"), globalSrc, "utf8");
+const docsVendorDir = path.join(root, "docs", "assets", "vendor");
+fs.mkdirSync(docsVendorDir, { recursive: true });
+fs.writeFileSync(path.join(docsVendorDir, "magma-rt-shim.global.js"), globalSrc, "utf8");
 
-console.log("Built dist/index.mjs, dist/index.cjs, dist/magma-rt-shim.global.js, docs/assets/magma-rt-shim.global.js");
+console.log("Built dist/index.mjs, dist/index.cjs, dist/magma-rt-shim.global.js, docs/assets/vendor/magma-rt-shim.global.js");
