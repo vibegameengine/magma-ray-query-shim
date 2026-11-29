@@ -55,4 +55,9 @@ ${coreBody
 `;
 fs.writeFileSync(path.join(distDir, "magma-rt-shim.global.js"), globalSrc, "utf8");
 
-console.log("Built dist/index.mjs, dist/index.cjs, dist/magma-rt-shim.global.js");
+// 4. Copy global browser bundle into docs/assets/ for self-contained GitHub Pages
+const docsAssetsDir = path.join(root, "docs", "assets");
+fs.mkdirSync(docsAssetsDir, { recursive: true });
+fs.writeFileSync(path.join(docsAssetsDir, "magma-rt-shim.global.js"), globalSrc, "utf8");
+
+console.log("Built dist/index.mjs, dist/index.cjs, dist/magma-rt-shim.global.js, docs/assets/magma-rt-shim.global.js");

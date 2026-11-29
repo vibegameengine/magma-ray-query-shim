@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scene 3: Glass Dielectrics &amp; Ray-Traced AO — magma-ray-query-shim</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="demo-page">
+  <div id="wrap">
+    <canvas id="c"></canvas>
+
+    <div class="hud">
+      <div class="hud-title">
+        <b>Scene 3 · Glass &amp; RT AO</b>
+        <a class="hud-back" href="../index.html">← Showcase</a>
+      </div>
+      <div id="status">Initializing WebGPU…</div>
+      <div id="stats" class="hud-stats"></div>
+      <div class="hud-hint">Drag to orbit • Scroll to zoom</div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">Dielectric &amp; AO Controls</div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="ior">Glass IOR</label><span class="val" id="ior-val">1.52</span></div>
+        <input id="ior" type="range" min="1.05" max="2.40" step="0.01" value="1.52">
+      </div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="aoRays">Hemisphere AO Rays</label><span class="val" id="aoRays-val">4</span></div>
+        <input id="aoRays" type="range" min="0" max="8" step="1" value="4">
+      </div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="aoRadius">AO Radius</label><span class="val" id="aoRadius-val">2.4</span></div>
+        <input id="aoRadius" type="range" min="0.5" max="5.0" step="0.1" value="2.4">
+      </div>
+
+      <div class="ctrl">
+        <label for="debugView">Render Mode</label>
+        <select id="debugView">
+          <option value="0" selected>Final (Glass + AO + Shadows)</option>
+          <option value="1">Ambient Occlusion Only</option>
+          <option value="2">Smooth Normals (barycentrics + o2w)</option>
+          <option value="3">Barycentric UV + front_face</option>
+        </select>
+      </div>
+
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="animate" checked> Animate Objects</label>
+      </div>
+
+      <div class="panel-sep"></div>
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="forceSw"> Force Software BVH</label>
+      </div>
+    </div>
+  </div>
+
+  <script src="../assets/magma-rt-shim.global.js"></script>
+  <script src="../assets/rt-common.js"></script>
+  <script>
+  (async () => {
+    const statusEl = document.getElementById("status");
+    const statsEl = document.getElementById("stats");
+    const canvas = document.getElementById("c");
+
+    const iorEl = document.getElementById("ior");
+    const aoRaysEl = document.getElementById("aoRays");
+    const aoRadiusEl = document.getElementById("aoRadius");
+    const debugViewEl = document.getElementById("debugView");
+    const animateEl = document.getElementById("animate");
+    const forceSwEl = document.getElementById("forceSw");
+
+    iorEl.oninput = () => (document.getElementById("ior-val").textContent = Number(iorEl.value).toFixed(2));
+    aoRaysEl.oninput = () => (document.getElementById("aoRays-val").textContent = aoRaysEl.value);
+    aoRadiusEl.oninput = () => (document.getElementById("aoRadius-val").textContent = Number(aoRadiusEl.value).toFixed(1));
+
+    let gpu;
+    try {
+      gpu = await RTCommon.initWebGPU(canvas, { width: 960, height: 540 });
+    } catch (e) {
+      statusEl.innerHTML = `<span class="err">${e.message}</span>`;
+      return;
+    }
+    const { device, ctx, format, mode, nativeCapable, W, H } = gpu;
+    RTCommon.wireSoftwareToggle(forceSwEl, mode, nativeCapable);
+
+    device.addEventListener("uncapturederror", (e) => {
+      statusEl.innerHTML = `<span class="err">GPU Error: ${e.error?.message || e}</span>`;
+    });
+
+    const sphereMesh = RTCommon.buildIcosphere(1.0, 2);
+    const torusMesh = RTCommon.buildTorus(0.95, 0.30, 22, 14);
+    const meshes = [
+      { name: "floor",    verts: RTCommon.buildPlane(16.0, 0.0), smooth: null },
+      { name: "sphere",   verts: sphereMesh.verts, smooth: sphereMesh.smoothNormals },
+      { name: "torus",    verts: torusMesh.verts, smooth: torusMesh.smoothNormals },
+      { name: "pedestal", verts: RTCommon.buildBox(2.2, 0.55, 2.2), smooth: null },
+      { name: "pillar",   verts: RTCommon.buildBox(0.75, 2.6, 0.75), smooth: null },
+      { name: "octa",     verts: RTCommon.buildOctahedron(0.85), smooth: null },
+    ];
+
+    const normChunks = meshes.map((m) => m.smooth || RTCommon.computeFlatVertexNormals(m.verts));
+    const meshOffsets = [];
+    let totalTris = 0;
+    for (const nc of normChunks) {
+      meshOffsets.push(totalTris);
+      totalTris += nc.length / 12;
+    }
+    const allVNorms = new Float32Array(totalTris * 12);
+    let cursor = 0;
+    for (const nc of normChunks) {
+      allVNorms.set(nc, cursor);
+      cursor += nc.length;
+    }
+    const vNormBuf = device.createBuffer({
+      size: allVNorms.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(vNormBuf, 0, allVNorms);
+
+    const blasList = [];
+    const blasBuilds = [];
+    for (const m of meshes) {
+      const b = RTCommon.createBlasForMesh(device, m.name, m.verts);
+      blasList.push(b.blas);
+      blasBuilds.push(b.buildEntry);
+    }
+
+    const tlas = device.createTlas({ label: "glassAoTlas", maxInstances: 12 });
+    {
+      const enc = device.createCommandEncoder();
+      enc.buildAccelerationStructures(blasBuilds, []);
+      device.queue.submit([enc.finish()]);
+    }
+
+    const outTex = device.createTexture({
+      size: [W, H],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+
+    // Uniforms: 10 vec4s
+    const uniformBuf = device.createBuffer({
+      size: 16 * 10,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const rtShader = device.createShaderModule({
+      code: `
+        enable magma_ray_query;
+
+        struct Uniforms {
+          camPos: vec4<f32>,
+          camFwd: vec4<f32>,
+          camRight: vec4<f32>,
+          camUp: vec4<f32>,
+          lightPos: vec4<f32>,
+          params: vec4<f32>,   // x=time, y=W, z=H, w=ior
+          aoCfg: vec4<f32>,    // x=aoRadius, y=0, z=0, w=0
+          cfg: vec4<u32>,      // x=aoRays, y=debugView, z=frameIdx, w=0
+          off0: vec4<u32>,     // floor, sphere, torus, pedestal
+          off1: vec4<u32>,     // pillar, octa, 0, 0
+        };
+
+        @group(0) @binding(0) var scene: acceleration_structure;
+        @group(0) @binding(1) var outImg: texture_storage_2d<rgba8unorm, write>;
+        @group(0) @binding(2) var<uniform> u: Uniforms;
+        @group(0) @binding(3) var<storage, read> vNormals: array<vec4<f32>>;
+
+        fn hash2(p: vec2<f32>, seed: f32) -> vec2<f32> {
+          let p3 = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973) + seed * 0.137);
+          let d = dot(p3, p3.yzx + 33.33);
+          return fract((p3.xx + p3.yz) * (p3.zy + d));
+        }
+
+        fn meshOffsetFor(meshId: u32) -> u32 {
+          if (meshId == 0u) { return u.off0.x; }
+          if (meshId == 1u) { return u.off0.y; }
+          if (meshId == 2u) { return u.off0.z; }
+          if (meshId == 3u) { return u.off0.w; }
+          if (meshId == 4u) { return u.off1.x; }
+          return u.off1.y;
+        }
+
+        fn skyColor(dir: vec3<f32>, lightDir: vec3<f32>) -> vec3<f32> {
+          let t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+          let horizon = vec3<f32>(0.24, 0.30, 0.42);
+          let zenith  = vec3<f32>(0.04, 0.08, 0.18);
+          var col = mix(horizon, zenith, pow(t, 0.72));
+          let sun = max(dot(dir, lightDir), 0.0);
+          col += vec3<f32>(1.0, 0.90, 0.72) * pow(sun, 72.0) * 1.6;
+          return col;
+        }
+
+        fn traceHemisphereAO(pos: vec3<f32>, n: vec3<f32>, px: vec2<f32>, aoRays: u32, radius: f32) -> f32 {
+          if (aoRays == 0u) { return 1.0; }
+          let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9);
+          let t = normalize(cross(up, n));
+          let b = cross(n, t);
+
+          var unoccluded = 0.0;
+          let golden = 2.3999632;
+          let baseRnd = hash2(px, f32(u.cfg.z & 31u));
+          for (var i: u32 = 0u; i < 8u; i++) {
+            if (i >= aoRays) { break; }
+            let u1 = (f32(i) + baseRnd.x) / f32(aoRays);
+            let phi = f32(i) * golden + baseRnd.y * 6.2831853;
+            let r = sqrt(clamp(u1, 0.0, 1.0));
+            let localDir = vec3<f32>(cos(phi) * r, sin(phi) * r, sqrt(max(0.0, 1.0 - u1)));
+            let aoDir = normalize(t * localDir.x + b * localDir.y + n * localDir.z);
+
+            var aq: ray_query;
+            rayQueryInitialize(&aq, scene, RayDesc(5u, 0xFFu, 0.01, radius, pos + n * 0.008, aoDir));
+            while (rayQueryProceed(&aq)) {}
+            if (rayQueryGetCommittedIntersection(&aq).kind == 0u) {
+              unoccluded += 1.0;
+            }
+          }
+          return unoccluded / f32(aoRays);
+        }
+
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+          let W = u32(u.params.y);
+          let H = u32(u.params.z);
+          if (gid.x >= W || gid.y >= H) { return; }
+
+          let px = vec2<f32>(f32(gid.x), f32(gid.y));
+          let uv = ((px + 0.5) / vec2<f32>(u.params.y, u.params.z)) * 2.0 - 1.0;
+          let aspect = u.params.y / u.params.z;
+
+          var rayOrigin = u.camPos.xyz;
+          var rayDir = normalize(u.camFwd.xyz + u.camRight.xyz * (uv.x * aspect * 0.56) - u.camUp.xyz * (uv.y * 0.56));
+          let lightDirGlobal = normalize(u.lightPos.xyz);
+
+          var radiance = vec3<f32>(0.0);
+          var throughput = vec3<f32>(1.0);
+          let ior = u.params.w;
+          let aoRays = u.cfg.x;
+          let aoRadius = u.aoCfg.x;
+          let debugView = u.cfg.y;
+
+          // Up to 6 bounces to support entering + exiting glass + reflection/refraction
+          for (var bounce: u32 = 0u; bounce < 6u; bounce++) {
+            var rq: ray_query;
+            rayQueryInitialize(&rq, scene, RayDesc(1u, 0xFFu, 0.002, 120.0, rayOrigin, rayDir));
+            while (rayQueryProceed(&rq)) {}
+            let hit = rayQueryGetCommittedIntersection(&rq);
+
+            if (hit.kind == 0u) {
+              if (debugView == 0u) {
+                radiance += throughput * skyColor(rayDir, lightDirGlobal);
+              } else if (debugView == 1u && bounce == 0u) {
+                radiance = vec3<f32>(1.0);
+              }
+              break;
+            }
+
+            let hitPos = rayOrigin + rayDir * hit.t;
+            let cid = hit.instance_custom_data;
+            let meshId = cid & 7u;
+            let matType = cid >> 3u; // 0=floor, 1=glassSphere, 2=glassTorus, 3=stone, 4=accentPillar, 5=crystalPrism
+
+            // Smooth normal interpolation using hit.barycentrics + hit.object_to_world
+            let triBase = (meshOffsetFor(meshId) + hit.primitive_index) * 3u;
+            let b = hit.barycentrics;
+            let w0 = 1.0 - b.x - b.y;
+            let localN = normalize(vNormals[triBase].xyz * w0 + vNormals[triBase + 1u].xyz * b.x + vNormals[triBase + 2u].xyz * b.y);
+            let o2w = hit.object_to_world;
+            let outwardN = normalize(o2w[0] * localN.x + o2w[1] * localN.y + o2w[2] * localN.z);
+
+            // Use hit.front_face to determine entering vs exiting dielectric
+            let frontFace = hit.front_face && (dot(rayDir, outwardN) < 0.0);
+            let worldN = select(-outwardN, outwardN, dot(rayDir, outwardN) < 0.0);
+
+            // Debug visualizations on primary hit
+            if (bounce == 0u && debugView == 2u) {
+              radiance = worldN * 0.5 + 0.5;
+              break;
+            }
+            if (bounce == 0u && debugView == 3u) {
+              let ffTint = select(vec3<f32>(1.0, 0.2, 0.2), vec3<f32>(1.0, 1.0, 1.0), frontFace);
+              radiance = vec3<f32>(b.x, b.y, w0) * ffTint;
+              break;
+            }
+
+            // Dielectric glass materials (1 = clear cyan glass, 2 = violet glass torus, 5 = diamond prism)
+            if (matType == 1u || matType == 2u || matType == 5u) {
+              if (debugView == 1u && bounce == 0u) {
+                let ao = traceHemisphereAO(hitPos, worldN, px, aoRays, aoRadius);
+                radiance = vec3<f32>(ao);
+                break;
+              }
+              let matIor = select(ior, ior * 1.15, matType == 5u);
+              let eta = select(matIor, 1.0 / matIor, frontFace);
+              let cosI = clamp(dot(-rayDir, worldN), 0.0, 1.0);
+              let r0 = pow((1.0 - eta) / (1.0 + eta), 2.0);
+              let fresnel = r0 + (1.0 - r0) * pow(1.0 - cosI, 5.0);
+
+              let refrDir = refract(rayDir, worldN, eta);
+              let tir = length(refrDir) < 0.001;
+
+              // Add crisp specular highlight from light source on outer glass surface
+              if (frontFace) {
+                let L = normalize(u.lightPos.xyz - hitPos);
+                let Hvec = normalize(L - rayDir);
+                let spec = pow(max(dot(worldN, Hvec), 0.0), 120.0);
+                radiance += throughput * vec3<f32>(1.0, 0.96, 0.90) * spec * 1.4;
+              }
+
+              // Tint slightly when traveling through glass
+              let glassTint = select(
+                select(vec3<f32>(0.88, 0.97, 1.0), vec3<f32>(0.93, 0.84, 1.0), matType == 2u),
+                vec3<f32>(0.95, 1.0, 0.92),
+                matType == 5u
+              );
+
+              if (tir || fresnel > 0.65) {
+                rayDir = reflect(rayDir, worldN);
+                rayOrigin = hitPos + worldN * 0.004;
+                throughput *= mix(vec3<f32>(1.0), glassTint, 0.2);
+              } else {
+                // Blend subtle reflection contribution from sky
+                let rDir = reflect(rayDir, worldN);
+                radiance += throughput * skyColor(rDir, lightDirGlobal) * fresnel * 0.55;
+                rayDir = normalize(refrDir);
+                rayOrigin = hitPos - worldN * 0.004;
+                throughput *= glassTint * (1.0 - fresnel * 0.35);
+              }
+              continue;
+            }
+
+            // Opaque matte/architectural materials with Ray-Traced Hemisphere AO + Shadows
+            let ao = traceHemisphereAO(hitPos, worldN, px, aoRays, aoRadius);
+            if (debugView == 1u) {
+              radiance = vec3<f32>(ao);
+              break;
+            }
+
+            var albedo = vec3<f32>(0.78, 0.79, 0.82);
+            var refl = 0.06;
+            if (matType == 0u) {
+              let cx = i32(floor(hitPos.x * 0.75));
+              let cz = i32(floor(hitPos.z * 0.75));
+              let chk = ((cx + cz) & 1) == 0;
+              albedo = select(vec3<f32>(0.36, 0.39, 0.45), vec3<f32>(0.76, 0.78, 0.82), chk);
+              refl = 0.15;
+            } else if (matType == 3u) {
+              albedo = vec3<f32>(0.84, 0.82, 0.78);
+              refl = 0.08;
+            } else if (matType == 4u) {
+              albedo = vec3<f32>(0.24, 0.48, 0.86);
+              refl = 0.14;
+            }
+
+            // Shadow ray
+            let toL = u.lightPos.xyz - hitPos;
+            let lDist = length(toL);
+            let L = toL / lDist;
+            let ndl = max(dot(worldN, L), 0.0);
+            var shadow = 1.0;
+            if (ndl > 0.0) {
+              var sq: ray_query;
+              rayQueryInitialize(&sq, scene, RayDesc(5u, 0xFFu, 0.005, lDist - 0.02, hitPos + worldN * 0.005, L));
+              while (rayQueryProceed(&sq)) {}
+              let shit = rayQueryGetCommittedIntersection(&sq);
+              if (shit.kind != 0u) {
+                let sMat = shit.instance_custom_data >> 3u;
+                // Glass casts softer translucent caustic-like shadow
+                shadow = select(0.10, 0.52, sMat == 1u || sMat == 2u || sMat == 5u);
+              }
+            }
+
+            let ambient = vec3<f32>(0.26, 0.30, 0.38) * ao;
+            let direct = vec3<f32>(1.18, 1.12, 1.00) * ndl * shadow;
+            radiance += throughput * albedo * (ambient + direct);
+
+            if (refl < 0.08 || bounce >= 3u) { break; }
+            throughput *= refl;
+            rayOrigin = hitPos + worldN * 0.004;
+            rayDir = reflect(rayDir, worldN);
+          }
+
+          if (debugView == 0u) {
+            let mapped = (radiance * (2.51 * radiance + 0.03)) / (radiance * (2.43 * radiance + 0.59) + 0.14);
+            radiance = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+          }
+          textureStore(outImg, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(clamp(radiance, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+        }
+      `,
+    });
+
+    const rtBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {} },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba8unorm" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    const rtPipe = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [rtBgl] }),
+      compute: { module: rtShader, entryPoint: "main" },
+    });
+    const rtBg = device.createBindGroup({
+      layout: rtBgl,
+      entries: [
+        { binding: 0, resource: tlas },
+        { binding: 1, resource: outTex.createView() },
+        { binding: 2, resource: { buffer: uniformBuf } },
+        { binding: 3, resource: { buffer: vNormBuf } },
+      ],
+    });
+
+    const blit = RTCommon.createBlitPipeline(device, format, outTex);
+    const cam = RTCommon.createOrbitCamera(canvas, {
+      yaw: 0.55, pitch: 0.28, dist: 7.4, minDist: 2.8, maxDist: 14.0,
+      minPitch: 0.04, maxPitch: 1.25, target: [0, 1.35, 0], autoOrbit: 0.002,
+    });
+
+    statusEl.innerHTML = mode === "hardware"
+      ? `<span class="ok">HARDWARE</span> — Native DXR 1.1 Ray Query`
+      : `<span class="sw">SOFTWARE-BVH</span> — 2-Level SAH BVH Compute`;
+
+    const uData = new ArrayBuffer(16 * 10);
+    const uF32 = new Float32Array(uData);
+    const uU32 = new Uint32Array(uData);
+
+    let frames = 0, frameCounter = 0, lastFpsTime = performance.now(), animT = 0, lastNow = performance.now();
+
+    function frame(now) {
+      const dt = Math.min(0.05, (now - lastNow) * 0.001);
+      lastNow = now;
+      if (animateEl.checked) {
+        animT += dt;
+        if (!cam.dragging) cam.yaw += 0.002;
+      }
+
+      const basis = cam.getBasis();
+      uF32.set([
+        ...basis.pos, 0,
+        ...basis.fwd, 0,
+        ...basis.right, 0,
+        ...basis.up, 0,
+        5.5, 8.0, 4.5, 0,
+        animT, W, H, parseFloat(iorEl.value),
+        parseFloat(aoRadiusEl.value), 0, 0, 0,
+      ], 0);
+      uU32[28] = parseInt(aoRaysEl.value, 10);
+      uU32[29] = parseInt(debugViewEl.value, 10);
+      uU32[30] = frameCounter++;
+      uU32[32] = meshOffsets[0];
+      uU32[33] = meshOffsets[1];
+      uU32[34] = meshOffsets[2];
+      uU32[35] = meshOffsets[3];
+      uU32[36] = meshOffsets[4];
+      uU32[37] = meshOffsets[5];
+      device.queue.writeBuffer(uniformBuf, 0, uData);
+
+      const instances = [
+        // 0: Floor
+        { blas: blasList[0], transform: RTCommon.makeTransform(0, 0, 0), customIndex: (0 << 3) | 0 },
+        // 1: Stone pedestal
+        { blas: blasList[3], transform: RTCommon.makeTransform(0, 0.275, 0, 0, 0, 0, 1), customIndex: (3 << 3) | 3 },
+        // 2: Central smooth glass sphere
+        { blas: blasList[1], transform: RTCommon.makeTransform(0, 1.65 + Math.sin(animT * 1.4) * 0.18, 0, 0, animT * 0.4, 0, 0.98), customIndex: (1 << 3) | 1 },
+        // 3: Rotating violet glass torus
+        { blas: blasList[2], transform: RTCommon.makeTransform(-2.1, 1.45, 0.6, animT * 0.7, animT * 0.5, 0.3, 0.82), customIndex: (2 << 3) | 2 },
+        // 4: Floating crystal prism
+        { blas: blasList[5], transform: RTCommon.makeTransform(2.05, 1.55 + Math.cos(animT * 1.6) * 0.2, 0.45, animT * 0.5, animT * 0.9, 0, 0.9), customIndex: (5 << 3) | 5 },
+        // 5-8: Architectural pillars framing AO crevices
+        { blas: blasList[4], transform: RTCommon.makeTransform(-2.4, 1.3, -2.2, 0, 0.2, 0, 1), customIndex: (3 << 3) | 4 },
+        { blas: blasList[4], transform: RTCommon.makeTransform( 2.4, 1.3, -2.2, 0, -0.2, 0, 1), customIndex: (3 << 3) | 4 },
+        { blas: blasList[4], transform: RTCommon.makeTransform( 0.0, 1.3, -2.8, 0, 0.0, 0, 1), customIndex: (4 << 3) | 4 },
+      ];
+
+      const enc = device.createCommandEncoder();
+      enc.buildAccelerationStructures([], [{ tlas, instances }]);
+
+      const cpass = enc.beginComputePass();
+      cpass.setPipeline(rtPipe);
+      cpass.setBindGroup(0, rtBg);
+      cpass.dispatchWorkgroups(Math.ceil(W / 8), Math.ceil(H / 8));
+      cpass.end();
+
+      blit.encode(enc, ctx);
+      device.queue.submit([enc.finish()]);
+
+      frames++;
+      if (now - lastFpsTime >= 500) {
+        const fps = Math.round((frames * 1000) / (now - lastFpsTime));
+        statsEl.textContent = `${W}×${H} • ${fps} FPS • ${instances.length} inst • ${totalTris} tris`;
+        frames = 0;
+        lastFpsTime = now;
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>

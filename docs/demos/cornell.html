@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scene 1: Ray-Traced Cornell Box — magma-ray-query-shim</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="demo-page">
+  <div id="wrap">
+    <canvas id="c"></canvas>
+
+    <div class="hud">
+      <div class="hud-title">
+        <b>Scene 1 · Cornell Box</b>
+        <a class="hud-back" href="../index.html">← Showcase</a>
+      </div>
+      <div id="status">Initializing WebGPU…</div>
+      <div id="stats" class="hud-stats"></div>
+      <div class="hud-hint">Drag to orbit • Scroll to zoom</div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">Cornell Box Controls</div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="bounces">Max Bounces</label><span class="val" id="bounces-val">3</span></div>
+        <input id="bounces" type="range" min="1" max="5" step="1" value="3">
+      </div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="shadowRays">Soft Shadow Rays</label><span class="val" id="shadowRays-val">2</span></div>
+        <input id="shadowRays" type="range" min="1" max="4" step="1" value="2">
+      </div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="roughness">Glossy Roughness</label><span class="val" id="roughness-val">0.12</span></div>
+        <input id="roughness" type="range" min="0.00" max="0.45" step="0.01" value="0.12">
+      </div>
+
+      <div class="ctrl">
+        <label for="matPreset">Sphere Material</label>
+        <select id="matPreset">
+          <option value="0" selected>Chrome Mirror + Gold Glossy</option>
+          <option value="1">Dual Chrome Mirrors</option>
+          <option value="2">Copper + Ceramic Matte</option>
+        </select>
+      </div>
+
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="animate" checked> Animate Scene</label>
+      </div>
+
+      <div class="panel-sep"></div>
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="forceSw"> Force Software BVH</label>
+      </div>
+    </div>
+  </div>
+
+  <script src="../assets/magma-rt-shim.global.js"></script>
+  <script src="../assets/rt-common.js"></script>
+  <script>
+  (async () => {
+    const statusEl = document.getElementById("status");
+    const statsEl = document.getElementById("stats");
+    const canvas = document.getElementById("c");
+
+    const bouncesEl = document.getElementById("bounces");
+    const shadowRaysEl = document.getElementById("shadowRays");
+    const roughnessEl = document.getElementById("roughness");
+    const matPresetEl = document.getElementById("matPreset");
+    const animateEl = document.getElementById("animate");
+    const forceSwEl = document.getElementById("forceSw");
+
+    bouncesEl.oninput = () => (document.getElementById("bounces-val").textContent = bouncesEl.value);
+    shadowRaysEl.oninput = () => (document.getElementById("shadowRays-val").textContent = shadowRaysEl.value);
+    roughnessEl.oninput = () => (document.getElementById("roughness-val").textContent = Number(roughnessEl.value).toFixed(2));
+
+    let gpu;
+    try {
+      gpu = await RTCommon.initWebGPU(canvas, { width: 960, height: 540 });
+    } catch (e) {
+      statusEl.innerHTML = `<span class="err">${e.message}</span>`;
+      return;
+    }
+    const { device, ctx, format, mode, nativeCapable, W, H } = gpu;
+    RTCommon.wireSoftwareToggle(forceSwEl, mode, nativeCapable);
+
+    device.addEventListener("uncapturederror", (e) => {
+      statusEl.innerHTML = `<span class="err">GPU Error: ${e.error?.message || e}</span>`;
+    });
+
+    // Cornell Box room walls (each separate BLAS so customIndex identifies wall material cleanly)
+    const S = 3.0; // half-width, height = 2*S = 6.0
+    const floorVerts = new Float32Array(RTCommon.buildQuad([-S, 0, -S], [S, 0, -S], [S, 0, S], [-S, 0, S]));
+    const ceilVerts  = new Float32Array(RTCommon.buildQuad([-S, 2*S, S], [S, 2*S, S], [S, 2*S, -S], [-S, 2*S, -S]));
+    const backVerts  = new Float32Array(RTCommon.buildQuad([-S, 0, -S], [-S, 2*S, -S], [S, 2*S, -S], [S, 0, -S]));
+    const leftVerts  = new Float32Array(RTCommon.buildQuad([-S, 0, S], [-S, 2*S, S], [-S, 2*S, -S], [-S, 0, -S]));
+    const rightVerts = new Float32Array(RTCommon.buildQuad([S, 0, -S], [S, 2*S, -S], [S, 2*S, S], [S, 0, S]));
+    const lightVerts = new Float32Array(RTCommon.buildQuad([-1.1, 2*S - 0.02, -1.1], [1.1, 2*S - 0.02, -1.1], [1.1, 2*S - 0.02, 1.1], [-1.1, 2*S - 0.02, 1.1]));
+
+    const sphereMesh = RTCommon.buildIcosphere(1.0, 2);
+    const tallBoxVerts = RTCommon.buildBox(1.45, 2.7, 1.45);
+    const shortBoxVerts = RTCommon.buildBox(1.35, 1.35, 1.35);
+
+    const meshDefs = [
+      { name: "floor", verts: floorVerts, smooth: null },
+      { name: "ceil",  verts: ceilVerts,  smooth: null },
+      { name: "back",  verts: backVerts,  smooth: null },
+      { name: "left",  verts: leftVerts,  smooth: null },
+      { name: "right", verts: rightVerts, smooth: null },
+      { name: "light", verts: lightVerts, smooth: null },
+      { name: "sphere", verts: sphereMesh.verts, smooth: sphereMesh.smoothNormals },
+      { name: "tallBox", verts: tallBoxVerts, smooth: null },
+      { name: "shortBox", verts: shortBoxVerts, smooth: null },
+    ];
+
+    // Pack per-vertex normals (3 vec4 per triangle) so spheres interpolate smoothly via barycentrics!
+    const normChunks = meshDefs.map((m) => m.smooth || RTCommon.computeFlatVertexNormals(m.verts));
+    const meshTriOffsets = [];
+    let totalTris = 0;
+    for (const nc of normChunks) {
+      meshTriOffsets.push(totalTris);
+      totalTris += nc.length / 12;
+    }
+    const allVNorms = new Float32Array(totalTris * 12);
+    let cursor = 0;
+    for (const nc of normChunks) {
+      allVNorms.set(nc, cursor);
+      cursor += nc.length;
+    }
+
+    const vNormBuf = device.createBuffer({
+      size: allVNorms.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(vNormBuf, 0, allVNorms);
+
+    const blasList = [];
+    const blasBuilds = [];
+    for (const m of meshDefs) {
+      const b = RTCommon.createBlasForMesh(device, m.name, m.verts);
+      blasList.push(b.blas);
+      blasBuilds.push(b.buildEntry);
+    }
+
+    const tlas = device.createTlas({ label: "cornellTlas", maxInstances: 12 });
+    {
+      const enc = device.createCommandEncoder();
+      enc.buildAccelerationStructures(blasBuilds, []);
+      device.queue.submit([enc.finish()]);
+    }
+
+    const outTex = device.createTexture({
+      size: [W, H],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+
+    // Uniforms: 10 vec4s = 160 bytes
+    const uniformBuf = device.createBuffer({
+      size: 16 * 10,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const rtShader = device.createShaderModule({
+      code: `
+        enable magma_ray_query;
+
+        struct Uniforms {
+          camPos: vec4<f32>,
+          camFwd: vec4<f32>,
+          camRight: vec4<f32>,
+          camUp: vec4<f32>,
+          params: vec4<f32>,   // x=time, y=W, z=H, w=roughness
+          cfg: vec4<u32>,      // x=maxBounces, y=shadowRays, z=matPreset, w=frameIdx
+          off0: vec4<u32>,     // floor, ceil, back, left
+          off1: vec4<u32>,     // right, light, sphere, tallBox
+          off2: vec4<u32>,     // shortBox, 0, 0, 0
+          lightPos: vec4<f32>, // xyz=center, w=halfSize
+        };
+
+        @group(0) @binding(0) var scene: acceleration_structure;
+        @group(0) @binding(1) var outImg: texture_storage_2d<rgba8unorm, write>;
+        @group(0) @binding(2) var<uniform> u: Uniforms;
+        @group(0) @binding(3) var<storage, read> vNormals: array<vec4<f32>>;
+
+        fn hash2(p: vec2<f32>, seed: f32) -> vec2<f32> {
+          let p3 = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973) + seed * 0.071);
+          let d = dot(p3, p3.yzx + 33.33);
+          return fract((p3.xx + p3.yz) * (p3.zy + d));
+        }
+
+        fn meshTriOffset(cid: u32) -> u32 {
+          if (cid == 0u) { return u.off0.x; }
+          if (cid == 1u) { return u.off0.y; }
+          if (cid == 2u) { return u.off0.z; }
+          if (cid == 3u) { return u.off0.w; }
+          if (cid == 4u) { return u.off1.x; }
+          if (cid == 5u) { return u.off1.y; }
+          if (cid == 6u || cid == 7u) { return u.off1.z; }
+          if (cid == 8u) { return u.off1.w; }
+          return u.off2.x;
+        }
+
+        // Returns (albedo.rgb, reflectivity) and outputs roughness via vec4
+        fn getMaterial(cid: u32, pos: vec3<f32>) -> vec4<f32> {
+          if (cid == 0u) { // Floor: subtle glossy marble tile
+            let tx = i32(floor(pos.x * 0.9));
+            let tz = i32(floor(pos.z * 0.9));
+            let chk = ((tx + tz) & 1) == 0;
+            return vec4<f32>(select(vec3<f32>(0.68, 0.67, 0.65), vec3<f32>(0.78, 0.76, 0.73), chk), 0.14);
+          }
+          if (cid == 1u) { return vec4<f32>(0.76, 0.76, 0.76, 0.0); } // Ceiling
+          if (cid == 2u) { return vec4<f32>(0.76, 0.75, 0.73, 0.04); } // Back wall
+          if (cid == 3u) { return vec4<f32>(0.78, 0.14, 0.12, 0.04); } // Red left wall
+          if (cid == 4u) { return vec4<f32>(0.14, 0.68, 0.22, 0.04); } // Green right wall
+          if (cid == 5u) { return vec4<f32>(1.0, 0.96, 0.88, 0.0); }   // Area light
+          if (cid == 6u) { // Primary sphere
+            if (u.cfg.z == 2u) { return vec4<f32>(0.92, 0.52, 0.34, 0.78); } // Copper
+            return vec4<f32>(0.95, 0.96, 0.99, 0.92);                        // Chrome
+          }
+          if (cid == 7u) { // Secondary orbiting sphere
+            if (u.cfg.z == 1u) { return vec4<f32>(0.94, 0.96, 1.00, 0.92); } // Chrome
+            if (u.cfg.z == 2u) { return vec4<f32>(0.24, 0.64, 0.95, 0.18); } // Ceramic matte
+            return vec4<f32>(0.98, 0.76, 0.28, 0.76);                        // Gold glossy
+          }
+          if (cid == 8u) { return vec4<f32>(0.84, 0.82, 0.78, 0.12); } // Tall box
+          return vec4<f32>(0.24, 0.52, 0.92, 0.25);                    // Rotating accent cube
+        }
+
+        fn jitterDir(dir: vec3<f32>, rough: f32, r: vec2<f32>) -> vec3<f32> {
+          if (rough <= 0.001) { return dir; }
+          let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
+          let t = normalize(cross(up, dir));
+          let b = cross(dir, t);
+          let a = r.x * 6.2831853;
+          let rad = rough * sqrt(r.y);
+          return normalize(dir + (t * cos(a) + b * sin(a)) * rad);
+        }
+
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+          let W = u32(u.params.y);
+          let H = u32(u.params.z);
+          if (gid.x >= W || gid.y >= H) { return; }
+
+          let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(u.params.y, u.params.z)) * 2.0 - 1.0;
+          let aspect = u.params.y / u.params.z;
+
+          var rayOrigin = u.camPos.xyz;
+          var rayDir = normalize(u.camFwd.xyz + u.camRight.xyz * (uv.x * aspect * 0.54) - u.camUp.xyz * (uv.y * 0.54));
+
+          var radiance = vec3<f32>(0.0);
+          var throughput = vec3<f32>(1.0);
+          let maxBounces = u.cfg.x;
+          let shadowCount = u.cfg.y;
+          let rough = u.params.w;
+
+          for (var bounce: u32 = 0u; bounce < 5u; bounce++) {
+            if (bounce >= maxBounces) { break; }
+
+            var rq: ray_query;
+            rayQueryInitialize(&rq, scene, RayDesc(1u, 0xFFu, 0.002, 80.0, rayOrigin, rayDir));
+            while (rayQueryProceed(&rq)) {}
+            let hit = rayQueryGetCommittedIntersection(&rq);
+
+            if (hit.kind == 0u) {
+              radiance += throughput * vec3<f32>(0.03, 0.04, 0.06);
+              break;
+            }
+
+            let cid = hit.instance_custom_data;
+            if (cid == 5u) {
+              radiance += throughput * vec3<f32>(3.4, 3.1, 2.65);
+              break;
+            }
+
+            let hitPos = rayOrigin + rayDir * hit.t;
+            let triBase = (meshTriOffset(cid) + hit.primitive_index) * 3u;
+            let b = hit.barycentrics;
+            let w0 = 1.0 - b.x - b.y;
+            let localN = normalize(vNormals[triBase].xyz * w0 + vNormals[triBase + 1u].xyz * b.x + vNormals[triBase + 2u].xyz * b.y);
+            let o2w = hit.object_to_world;
+            var worldN = normalize(o2w[0] * localN.x + o2w[1] * localN.y + o2w[2] * localN.z);
+            if (dot(worldN, rayDir) > 0.0) { worldN = -worldN; }
+
+            let mat = getMaterial(cid, hitPos);
+            let albedo = mat.xyz;
+            let refl = mat.w;
+
+            // Jittered area-light soft shadow rays
+            var shadowSum = 0.0;
+            for (var s: u32 = 0u; s < 4u; s++) {
+              if (s >= shadowCount) { break; }
+              let rnd = hash2(vec2<f32>(f32(gid.x), f32(gid.y)), f32(bounce * 7u + s * 13u + (u.cfg.w & 63u)));
+              let samplePt = u.lightPos.xyz + vec3<f32>((rnd.x * 2.0 - 1.0) * u.lightPos.w, 0.0, (rnd.y * 2.0 - 1.0) * u.lightPos.w);
+              let toL = samplePt - hitPos;
+              let lDist = length(toL);
+              let L = toL / lDist;
+              let ndl = max(dot(worldN, L), 0.0);
+              if (ndl > 0.0) {
+                var sq: ray_query;
+                rayQueryInitialize(&sq, scene, RayDesc(5u, 0xFFu, 0.004, lDist - 0.03, hitPos + worldN * 0.004, L));
+                while (rayQueryProceed(&sq)) {}
+                let shit = rayQueryGetCommittedIntersection(&sq);
+                if (shit.kind == 0u || shit.instance_custom_data == 5u) {
+                  let atten = 14.0 / (lDist * lDist + 3.0);
+                  shadowSum += ndl * atten;
+                }
+              }
+            }
+            let directLight = shadowSum / f32(shadowCount);
+
+            // Simple color-bleed ambient approximation from red/green walls
+            let bleedL = vec3<f32>(0.24, 0.04, 0.03) * clamp((-hitPos.x + 3.0) / 6.0, 0.0, 1.0);
+            let bleedR = vec3<f32>(0.04, 0.20, 0.06) * clamp((hitPos.x + 3.0) / 6.0, 0.0, 1.0);
+            let ambient = vec3<f32>(0.09, 0.09, 0.10) + (bleedL + bleedR) * 0.45;
+
+            let toCenter = normalize(u.lightPos.xyz - hitPos);
+            let Hvec = normalize(toCenter - rayDir);
+            let spec = pow(max(dot(worldN, Hvec), 0.0), mix(96.0, 16.0, rough)) * directLight * (0.25 + refl);
+
+            let shaded = albedo * (ambient + vec3<f32>(1.15, 1.07, 0.94) * directLight) + vec3<f32>(0.9) * spec;
+
+            let cosT = clamp(dot(-rayDir, worldN), 0.0, 1.0);
+            let fres = refl + (1.0 - refl) * pow(1.0 - cosT, 5.0) * 0.35;
+
+            radiance += throughput * shaded * (1.0 - fres * 0.85);
+            if (refl < 0.02) { break; }
+
+            let tint = mix(vec3<f32>(1.0), albedo, 0.5);
+            throughput *= tint * fres;
+            if (max(throughput.x, max(throughput.y, throughput.z)) < 0.02) { break; }
+
+            let reflDir = reflect(rayDir, worldN);
+            let rj = hash2(vec2<f32>(f32(gid.x), f32(gid.y)), f32(bounce * 19u + (u.cfg.w & 63u)));
+            let surfRough = select(rough, rough * 0.25, cid == 6u);
+            rayDir = jitterDir(reflDir, surfRough, rj);
+            if (dot(rayDir, worldN) < 0.01) { rayDir = reflDir; }
+            rayOrigin = hitPos + worldN * 0.004;
+          }
+
+          let mapped = (radiance * (2.51 * radiance + 0.03)) / (radiance * (2.43 * radiance + 0.59) + 0.14);
+          let gamma = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+          textureStore(outImg, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(gamma, 1.0));
+        }
+      `,
+    });
+
+    const rtBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {} },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba8unorm" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    const rtPipe = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [rtBgl] }),
+      compute: { module: rtShader, entryPoint: "main" },
+    });
+    const rtBg = device.createBindGroup({
+      layout: rtBgl,
+      entries: [
+        { binding: 0, resource: tlas },
+        { binding: 1, resource: outTex.createView() },
+        { binding: 2, resource: { buffer: uniformBuf } },
+        { binding: 3, resource: { buffer: vNormBuf } },
+      ],
+    });
+
+    const blit = RTCommon.createBlitPipeline(device, format, outTex);
+    const cam = RTCommon.createOrbitCamera(canvas, {
+      yaw: 0.0, pitch: 0.05, dist: 8.6, minDist: 3.5, maxDist: 12.0,
+      minPitch: -0.35, maxPitch: 0.65, target: [0, 2.7, 0], autoOrbit: 0,
+    });
+
+    statusEl.innerHTML = mode === "hardware"
+      ? `<span class="ok">HARDWARE</span> — Native DXR 1.1 Ray Query`
+      : `<span class="sw">SOFTWARE-BVH</span> — 2-Level SAH BVH Compute`;
+
+    const uData = new ArrayBuffer(16 * 10);
+    const uF32 = new Float32Array(uData);
+    const uU32 = new Uint32Array(uData);
+
+    let frames = 0, frameCounter = 0, lastFpsTime = performance.now(), animT = 0, lastNow = performance.now();
+
+    function frame(now) {
+      const dt = Math.min(0.05, (now - lastNow) * 0.001);
+      lastNow = now;
+      if (animateEl.checked) animT += dt;
+
+      const basis = cam.getBasis();
+      uF32.set([
+        ...basis.pos, 0,
+        ...basis.fwd, 0,
+        ...basis.right, 0,
+        ...basis.up, 0,
+        animT, W, H, parseFloat(roughnessEl.value),
+      ], 0);
+      uU32[20] = parseInt(bouncesEl.value, 10);
+      uU32[21] = parseInt(shadowRaysEl.value, 10);
+      uU32[22] = parseInt(matPresetEl.value, 10);
+      uU32[23] = frameCounter++;
+      uU32[24] = meshTriOffsets[0];
+      uU32[25] = meshTriOffsets[1];
+      uU32[26] = meshTriOffsets[2];
+      uU32[27] = meshTriOffsets[3];
+      uU32[28] = meshTriOffsets[4];
+      uU32[29] = meshTriOffsets[5];
+      uU32[30] = meshTriOffsets[6];
+      uU32[31] = meshTriOffsets[7];
+      uU32[32] = meshTriOffsets[8];
+      uF32[36] = 0.0; uF32[37] = 2 * S - 0.04; uF32[38] = 0.0; uF32[39] = 1.05;
+      device.queue.writeBuffer(uniformBuf, 0, uData);
+
+      const enc = device.createCommandEncoder();
+      const id = RTCommon.makeTransform(0, 0, 0);
+      const instances = [
+        { blas: blasList[0], transform: id, customIndex: 0 },
+        { blas: blasList[1], transform: id, customIndex: 1 },
+        { blas: blasList[2], transform: id, customIndex: 2 },
+        { blas: blasList[3], transform: id, customIndex: 3 },
+        { blas: blasList[4], transform: id, customIndex: 4 },
+        { blas: blasList[5], transform: id, customIndex: 5 },
+        // Tall box in back-left
+        { blas: blasList[7], transform: RTCommon.makeTransform(-1.25, 1.35, -1.0, 0, 0.32, 0, 1), customIndex: 8 },
+        // Rotating accent cube in front-right
+        { blas: blasList[8], transform: RTCommon.makeTransform(1.25, 0.95 + Math.sin(animT * 1.8) * 0.22, 0.75, animT * 0.4, animT * 0.7, 0, 0.85), customIndex: 9 },
+        // Central hovering mirror sphere
+        { blas: blasList[6], transform: RTCommon.makeTransform(-0.15, 1.45 + Math.sin(animT * 1.4) * 0.35, 0.2, 0, animT * 0.3, 0, 0.95), customIndex: 6 },
+        // Orbiting glossy gold/chrome sphere
+        { blas: blasList[6], transform: RTCommon.makeTransform(Math.cos(animT * 1.1) * 1.55, 3.25 + Math.cos(animT * 1.7) * 0.3, Math.sin(animT * 1.1) * 1.35, 0, 0, 0, 0.62), customIndex: 7 },
+      ];
+      enc.buildAccelerationStructures([], [{ tlas, instances }]);
+
+      const cpass = enc.beginComputePass();
+      cpass.setPipeline(rtPipe);
+      cpass.setBindGroup(0, rtBg);
+      cpass.dispatchWorkgroups(Math.ceil(W / 8), Math.ceil(H / 8));
+      cpass.end();
+
+      blit.encode(enc, ctx);
+      device.queue.submit([enc.finish()]);
+
+      frames++;
+      if (now - lastFpsTime >= 500) {
+        const fps = Math.round((frames * 1000) / (now - lastFpsTime));
+        statsEl.textContent = `${W}×${H} • ${fps} FPS • ${instances.length} inst • ${totalTris} tris`;
+        frames = 0;
+        lastFpsTime = now;
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>

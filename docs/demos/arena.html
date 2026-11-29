@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scene 2: Dynamic Multi-Instance RT Arena — magma-ray-query-shim</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="demo-page">
+  <div id="wrap">
+    <canvas id="c"></canvas>
+
+    <div class="hud">
+      <div class="hud-title">
+        <b>Scene 2 · Dynamic RT Arena</b>
+        <a class="hud-back" href="../index.html">← Showcase</a>
+      </div>
+      <div id="status">Initializing WebGPU…</div>
+      <div id="stats" class="hud-stats"></div>
+      <div class="hud-hint">Drag to orbit • Scroll to zoom</div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">Arena Controls</div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="instCount">TLAS Instances</label><span class="val" id="instCount-val">14</span></div>
+        <input id="instCount" type="range" min="6" max="20" step="1" value="14">
+      </div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="bounces">Reflection Bounces</label><span class="val" id="bounces-val">3</span></div>
+        <input id="bounces" type="range" min="1" max="4" step="1" value="3">
+      </div>
+
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="speed">Animation Speed</label><span class="val" id="speed-val">1.0×</span></div>
+        <input id="speed" type="range" min="0.0" max="2.5" step="0.1" value="1.0">
+      </div>
+
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="autoOrbit" checked> Auto-Orbit Camera</label>
+      </div>
+
+      <div class="panel-sep"></div>
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="forceSw"> Force Software BVH</label>
+      </div>
+    </div>
+  </div>
+
+  <script src="../assets/magma-rt-shim.global.js"></script>
+  <script src="../assets/rt-common.js"></script>
+  <script>
+  (async () => {
+    const statusEl = document.getElementById("status");
+    const statsEl = document.getElementById("stats");
+    const canvas = document.getElementById("c");
+
+    const instCountEl = document.getElementById("instCount");
+    const bouncesEl = document.getElementById("bounces");
+    const speedEl = document.getElementById("speed");
+    const autoOrbitEl = document.getElementById("autoOrbit");
+    const forceSwEl = document.getElementById("forceSw");
+
+    instCountEl.oninput = () => (document.getElementById("instCount-val").textContent = instCountEl.value);
+    bouncesEl.oninput = () => (document.getElementById("bounces-val").textContent = bouncesEl.value);
+    speedEl.oninput = () => (document.getElementById("speed-val").textContent = `${Number(speedEl.value).toFixed(1)}×`);
+
+    let gpu;
+    try {
+      gpu = await RTCommon.initWebGPU(canvas, { width: 960, height: 540 });
+    } catch (e) {
+      statusEl.innerHTML = `<span class="err">${e.message}</span>`;
+      return;
+    }
+    const { device, ctx, format, mode, nativeCapable, W, H } = gpu;
+    RTCommon.wireSoftwareToggle(forceSwEl, mode, nativeCapable);
+
+    device.addEventListener("uncapturederror", (e) => {
+      statusEl.innerHTML = `<span class="err">GPU Error: ${e.error?.message || e}</span>`;
+    });
+
+    const sphereMesh = RTCommon.buildIcosphere(1.0, 2);
+    const torusMesh = RTCommon.buildTorus(1.0, 0.32, 20, 12);
+    const meshes = [
+      { name: "floor",  verts: RTCommon.buildPlane(18.0, 0.0), smooth: null },
+      { name: "sphere", verts: sphereMesh.verts, smooth: sphereMesh.smoothNormals },
+      { name: "cube",   verts: RTCommon.buildBox(1.25), smooth: null },
+      { name: "octa",   verts: RTCommon.buildOctahedron(1.05), smooth: null },
+      { name: "torus",  verts: torusMesh.verts, smooth: torusMesh.smoothNormals },
+    ];
+
+    const normChunks = meshes.map((m) => m.smooth || RTCommon.computeFlatVertexNormals(m.verts));
+    const meshOffsets = [];
+    let totalUniqueTris = 0;
+    for (const nc of normChunks) {
+      meshOffsets.push(totalUniqueTris);
+      totalUniqueTris += nc.length / 12;
+    }
+    const allVNorms = new Float32Array(totalUniqueTris * 12);
+    let cursor = 0;
+    for (const nc of normChunks) {
+      allVNorms.set(nc, cursor);
+      cursor += nc.length;
+    }
+    const vNormBuf = device.createBuffer({
+      size: allVNorms.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(vNormBuf, 0, allVNorms);
+
+    const blasList = [];
+    const blasBuilds = [];
+    const meshTriCounts = [];
+    for (const m of meshes) {
+      const b = RTCommon.createBlasForMesh(device, m.name, m.verts);
+      blasList.push(b.blas);
+      blasBuilds.push(b.buildEntry);
+      meshTriCounts.push(b.triCount);
+    }
+
+    const MAX_INSTANCES = 24;
+    const tlas = device.createTlas({ label: "arenaTlas", maxInstances: MAX_INSTANCES });
+    {
+      const enc = device.createCommandEncoder();
+      enc.buildAccelerationStructures(blasBuilds, []);
+      device.queue.submit([enc.finish()]);
+    }
+
+    const outTex = device.createTexture({
+      size: [W, H],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+
+    // Uniforms: 9 vec4s
+    const uniformBuf = device.createBuffer({
+      size: 16 * 9,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const rtShader = device.createShaderModule({
+      code: `
+        enable magma_ray_query;
+
+        struct Uniforms {
+          camPos: vec4<f32>,
+          camFwd: vec4<f32>,
+          camRight: vec4<f32>,
+          camUp: vec4<f32>,
+          lightPos: vec4<f32>,
+          params: vec4<f32>,     // x=time, y=W, z=H, w=fov
+          meshOff0: vec4<u32>,   // floor, sphere, cube, octa
+          meshOff1: vec4<u32>,   // torus, maxBounces, 0, 0
+          pad: vec4<u32>,
+        };
+
+        @group(0) @binding(0) var scene: acceleration_structure;
+        @group(0) @binding(1) var outImg: texture_storage_2d<rgba8unorm, write>;
+        @group(0) @binding(2) var<uniform> u: Uniforms;
+        @group(0) @binding(3) var<storage, read> vNormals: array<vec4<f32>>;
+
+        fn skyColor(dir: vec3<f32>, lightDir: vec3<f32>) -> vec3<f32> {
+          let t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+          let horizon = vec3<f32>(0.13, 0.19, 0.32);
+          let zenith  = vec3<f32>(0.015, 0.035, 0.09);
+          var col = mix(horizon, zenith, pow(t, 0.68));
+          let sun = max(dot(dir, lightDir), 0.0);
+          col += vec3<f32>(1.0, 0.84, 0.58) * pow(sun, 96.0) * 1.9;
+          col += vec3<f32>(0.34, 0.48, 0.78) * pow(sun, 8.0) * 0.28;
+          return col;
+        }
+
+        // customIndex encodes: low 3 bits = meshId (0..4), high bits = materialId
+        fn meshOffsetFor(meshId: u32) -> u32 {
+          if (meshId == 0u) { return u.meshOff0.x; }
+          if (meshId == 1u) { return u.meshOff0.y; }
+          if (meshId == 2u) { return u.meshOff0.z; }
+          if (meshId == 3u) { return u.meshOff0.w; }
+          return u.meshOff1.x;
+        }
+
+        fn getMaterial(matId: u32, worldPos: vec3<f32>) -> vec4<f32> {
+          if (matId == 0u) {
+            let cx = i32(floor(worldPos.x));
+            let cz = i32(floor(worldPos.z));
+            let chk = ((cx + cz) & 1) == 0;
+            let ring = abs(fract(length(worldPos.xz) * 0.25) - 0.5) < 0.025;
+            var base = select(vec3<f32>(0.07, 0.09, 0.13), vec3<f32>(0.76, 0.80, 0.86), chk);
+            if (ring) { base = mix(base, vec3<f32>(0.30, 0.65, 1.0), 0.55); }
+            return vec4<f32>(base, 0.34);
+          }
+          if (matId == 1u) { return vec4<f32>(0.94, 0.96, 1.00, 0.90); } // chrome
+          if (matId == 2u) { return vec4<f32>(0.98, 0.74, 0.22, 0.72); } // gold
+          if (matId == 3u) { return vec4<f32>(0.20, 0.82, 1.00, 0.62); } // cyan
+          if (matId == 4u) { return vec4<f32>(0.96, 0.24, 0.30, 0.30); } // crimson
+          if (matId == 5u) { return vec4<f32>(0.22, 0.90, 0.48, 0.34); } // emerald
+          if (matId == 6u) { return vec4<f32>(0.84, 0.36, 0.98, 0.58); } // amethyst
+          return vec4<f32>(0.98, 0.48, 0.22, 0.48);                      // copper
+        }
+
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+          let W = u32(u.params.y);
+          let H = u32(u.params.z);
+          if (gid.x >= W || gid.y >= H) { return; }
+
+          let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(u.params.y, u.params.z)) * 2.0 - 1.0;
+          let aspect = u.params.y / u.params.z;
+
+          var rayOrigin = u.camPos.xyz;
+          var rayDir = normalize(u.camFwd.xyz + u.camRight.xyz * (uv.x * aspect * u.params.w) - u.camUp.xyz * (uv.y * u.params.w));
+          let lightDirGlobal = normalize(u.lightPos.xyz);
+
+          var radiance = vec3<f32>(0.0);
+          var throughput = vec3<f32>(1.0);
+          let maxBounces = u.meshOff1.y;
+
+          for (var bounce: u32 = 0u; bounce < 4u; bounce++) {
+            if (bounce >= maxBounces) { break; }
+
+            var rq: ray_query;
+            rayQueryInitialize(&rq, scene, RayDesc(1u, 0xFFu, 0.002, 140.0, rayOrigin, rayDir));
+            while (rayQueryProceed(&rq)) {}
+            let hit = rayQueryGetCommittedIntersection(&rq);
+
+            if (hit.kind == 0u) {
+              radiance += throughput * skyColor(rayDir, lightDirGlobal);
+              break;
+            }
+
+            let hitPos = rayOrigin + rayDir * hit.t;
+            let cid = hit.instance_custom_data;
+            let meshId = cid & 7u;
+            let matId = cid >> 3u;
+
+            let triBase = (meshOffsetFor(meshId) + hit.primitive_index) * 3u;
+            let b = hit.barycentrics;
+            let w0 = 1.0 - b.x - b.y;
+            let localN = normalize(vNormals[triBase].xyz * w0 + vNormals[triBase + 1u].xyz * b.x + vNormals[triBase + 2u].xyz * b.y);
+            let o2w = hit.object_to_world;
+            var worldN = normalize(o2w[0] * localN.x + o2w[1] * localN.y + o2w[2] * localN.z);
+            if (dot(worldN, rayDir) > 0.0) { worldN = -worldN; }
+
+            let mat = getMaterial(matId, hitPos);
+            let albedo = mat.xyz;
+            let refl = mat.w;
+
+            let toLight = u.lightPos.xyz - hitPos;
+            let lightDist = length(toLight);
+            let L = toLight / lightDist;
+            var shadow = 1.0;
+            let ndotl = max(dot(worldN, L), 0.0);
+            if (ndotl > 0.0) {
+              var sq: ray_query;
+              rayQueryInitialize(&sq, scene, RayDesc(5u, 0xFFu, 0.005, lightDist - 0.01, hitPos + worldN * 0.004, L));
+              while (rayQueryProceed(&sq)) {}
+              if (rayQueryGetCommittedIntersection(&sq).kind != 0u) {
+                shadow = 0.08;
+              }
+            }
+
+            let Hvec = normalize(L - rayDir);
+            let spec = pow(max(dot(worldN, Hvec), 0.0), 56.0) * shadow;
+            let ambient = vec3<f32>(0.10, 0.13, 0.21) * (0.6 + 0.4 * worldN.y);
+            let direct = albedo * (ambient + vec3<f32>(1.18, 1.10, 0.96) * ndotl * shadow) + vec3<f32>(0.75) * spec * (0.2 + refl);
+
+            let cosTheta = clamp(dot(-rayDir, worldN), 0.0, 1.0);
+            let f = refl + (1.0 - refl) * pow(1.0 - cosTheta, 5.0) * 0.55;
+
+            radiance += throughput * direct * (1.0 - f * 0.78);
+            throughput *= mix(vec3<f32>(1.0), albedo, 0.45) * f;
+            if (max(throughput.x, max(throughput.y, throughput.z)) < 0.025) { break; }
+
+            rayOrigin = hitPos + worldN * 0.004;
+            rayDir = reflect(rayDir, worldN);
+          }
+
+          let mapped = (radiance * (2.51 * radiance + 0.03)) / (radiance * (2.43 * radiance + 0.59) + 0.14);
+          let gamma = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+          textureStore(outImg, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(gamma, 1.0));
+        }
+      `,
+    });
+
+    const rtBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {} },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba8unorm" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    const rtPipe = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [rtBgl] }),
+      compute: { module: rtShader, entryPoint: "main" },
+    });
+    const rtBg = device.createBindGroup({
+      layout: rtBgl,
+      entries: [
+        { binding: 0, resource: tlas },
+        { binding: 1, resource: outTex.createView() },
+        { binding: 2, resource: { buffer: uniformBuf } },
+        { binding: 3, resource: { buffer: vNormBuf } },
+      ],
+    });
+
+    const blit = RTCommon.createBlitPipeline(device, format, outTex);
+    const cam = RTCommon.createOrbitCamera(canvas, {
+      yaw: 0.62, pitch: 0.34, dist: 9.2, minDist: 3.5, maxDist: 18.0,
+      minPitch: 0.06, maxPitch: 1.25, target: [0, 1.15, 0], autoOrbit: 0.003,
+    });
+
+    statusEl.innerHTML = mode === "hardware"
+      ? `<span class="ok">HARDWARE</span> — Native DXR 1.1 Ray Query`
+      : `<span class="sw">SOFTWARE-BVH</span> — 2-Level SAH BVH Compute`;
+
+    const uData = new ArrayBuffer(16 * 9);
+    const uF32 = new Float32Array(uData);
+    const uU32 = new Uint32Array(uData);
+
+    let frames = 0, lastFpsTime = performance.now(), animT = 0, lastNow = performance.now();
+
+    function frame(now) {
+      const dt = Math.min(0.05, (now - lastNow) * 0.001);
+      lastNow = now;
+      animT += dt * parseFloat(speedEl.value);
+      if (!cam.dragging && autoOrbitEl.checked) cam.yaw += 0.003 * Math.max(0.2, parseFloat(speedEl.value));
+
+      const basis = cam.getBasis();
+      const lx = Math.cos(animT * 0.65) * 6.5;
+      const ly = 7.2 + Math.sin(animT * 1.1) * 0.9;
+      const lz = Math.sin(animT * 0.65) * 6.5;
+
+      uF32.set([
+        ...basis.pos, 0,
+        ...basis.fwd, 0,
+        ...basis.right, 0,
+        ...basis.up, 0,
+        lx, ly, lz, 0,
+        animT, W, H, 0.58,
+      ], 0);
+      uU32[24] = meshOffsets[0];
+      uU32[25] = meshOffsets[1];
+      uU32[26] = meshOffsets[2];
+      uU32[27] = meshOffsets[3];
+      uU32[28] = meshOffsets[4];
+      uU32[29] = parseInt(bouncesEl.value, 10);
+      device.queue.writeBuffer(uniformBuf, 0, uData);
+
+      const targetCount = parseInt(instCountEl.value, 10);
+      const instances = [
+        // 0: Floor
+        { blas: blasList[0], transform: RTCommon.makeTransform(0, 0, 0), customIndex: (0 << 3) | 0 },
+        // 1: Central floating chrome sphere
+        { blas: blasList[1], transform: RTCommon.makeTransform(0, 1.45 + Math.sin(animT * 1.5) * 0.28, 0, 0, animT * 0.5, 0, 1.1), customIndex: (1 << 3) | 1 },
+        // 2: Gyroscopic gold torus around center
+        { blas: blasList[4], transform: RTCommon.makeTransform(0, 1.45 + Math.sin(animT * 1.5) * 0.28, 0, animT * 0.8, animT * 0.5, 0.4, 1.65), customIndex: (2 << 3) | 4 },
+      ];
+
+      let instTris = meshTriCounts[0] + meshTriCounts[1] + meshTriCounts[4];
+      const ringN = Math.max(0, targetCount - instances.length);
+      for (let i = 0; i < ringN; i++) {
+        const ring = i < 7 ? 0 : 1;
+        const idxInRing = ring === 0 ? i : i - 7;
+        const countInRing = ring === 0 ? Math.min(7, ringN) : Math.max(1, ringN - 7);
+        const radius = ring === 0 ? 3.2 : 5.4;
+        const dir = ring === 0 ? 1 : -0.7;
+        const ang = (idxInRing / countInRing) * Math.PI * 2 + animT * (0.45 * dir);
+        const meshId = (i % 3) + 1; // 1=sphere, 2=cube, 3=octa
+        const matId = (i % 7) + 1;
+        const y = 0.85 + ring * 0.45 + Math.sin(animT * 1.8 + i * 1.1) * 0.35;
+        const sc = meshId === 1 ? 0.58 : (meshId === 2 ? 0.72 : 0.78);
+        instances.push({
+          blas: blasList[meshId],
+          transform: RTCommon.makeTransform(
+            Math.cos(ang) * radius, y, Math.sin(ang) * radius,
+            animT * (0.6 + (i % 3) * 0.25), animT * (0.9 - (i % 2) * 0.4), i * 0.3, sc
+          ),
+          customIndex: (matId << 3) | meshId,
+        });
+        instTris += meshTriCounts[meshId];
+      }
+
+      const enc = device.createCommandEncoder();
+      enc.buildAccelerationStructures([], [{ tlas, instances }]);
+
+      const cpass = enc.beginComputePass();
+      cpass.setPipeline(rtPipe);
+      cpass.setBindGroup(0, rtBg);
+      cpass.dispatchWorkgroups(Math.ceil(W / 8), Math.ceil(H / 8));
+      cpass.end();
+
+      blit.encode(enc, ctx);
+      device.queue.submit([enc.finish()]);
+
+      frames++;
+      if (now - lastFpsTime >= 500) {
+        const fps = Math.round((frames * 1000) / (now - lastFpsTime));
+        statsEl.textContent = `${W}×${H} • ${fps} FPS • ${instances.length} inst • ${instTris} inst-tris`;
+        frames = 0;
+        lastFpsTime = now;
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>
