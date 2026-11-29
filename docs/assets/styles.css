@@ -89,8 +89,22 @@ h3 { font-size: 1.12rem; margin: 0 0 8px; }
   position: relative; overflow: hidden;
 }
 .thumb-cornell { background: radial-gradient(circle at 30% 40%, rgba(239,68,68,0.45), transparent 55%), radial-gradient(circle at 75% 45%, rgba(34,197,94,0.42), transparent 55%), linear-gradient(160deg, #1b2234, #0c1018); }
+.thumb-sponza  { background: radial-gradient(circle at 50% 25%, rgba(251,191,36,0.52), transparent 55%), radial-gradient(circle at 20% 70%, rgba(220,38,38,0.38), transparent 50%), linear-gradient(160deg, #271f17, #0d0f18); }
 .thumb-arena   { background: radial-gradient(circle at 50% 35%, rgba(96,165,250,0.5), transparent 52%), radial-gradient(circle at 25% 75%, rgba(251,191,36,0.35), transparent 50%), linear-gradient(160deg, #131c2e, #090d16); }
 .thumb-glass   { background: radial-gradient(circle at 60% 35%, rgba(103,232,249,0.5), transparent 52%), radial-gradient(circle at 35% 70%, rgba(167,139,250,0.42), transparent 55%), linear-gradient(160deg, #181c30, #0a0e18); }
+
+.live-stage {
+  margin-top: 26px; border-radius: 16px; overflow: hidden;
+  border: 1px solid var(--border-strong); background: #05070c;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+.live-stage-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 16px; background: rgba(14, 20, 32, 0.92); border-bottom: 1px solid var(--border);
+  font-size: 13px; color: #cbd5e1;
+}
+.live-stage iframe { width: 100%; height: 540px; border: 0; display: block; background: #05070c; }
+.grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(255px, 1fr)); gap: 18px; }
 .card p { margin: 0; color: var(--muted); font-size: 14px; flex: 1; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag {
