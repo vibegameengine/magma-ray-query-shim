@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Crytek Sponza (262k tris) — Real-Time WebGPU Path Tracing &amp; SVGF Denoiser</title>
+  <title>Crytek Sponza (262k tris) — Real-Time SVGF Temporal Denoiser &amp; OIDN</title>
   <link rel="stylesheet" href="../assets/styles.css">
 </head>
 <body class="demo-page">
@@ -21,7 +21,7 @@
     </div>
 
     <div class="panel">
-      <div class="panel-head">Sponza GI &amp; SVGF Denoiser</div>
+      <div class="panel-head">Sponza GI &amp; Temporal SVGF</div>
 
       <div class="ctrl">
         <label for="camPreset">Camera Viewpoint</label>
@@ -56,10 +56,10 @@
       <div class="ctrl">
         <label for="denoiseMode">Denoiser</label>
         <select id="denoiseMode">
-          <option value="atrous" selected>À-Trous SVGF (Fast 120 FPS)</option>
-          <option value="oidn-small">OIDN Neural U-Net (Small 0.6 MB)</option>
-          <option value="oidn-std">OIDN Neural U-Net (Std 1.8 MB)</option>
-          <option value="off">Off (Raw Path Tracer)</option>
+          <option value="svgf" selected>SVGF Temporal + À-Trous (120 FPS)</option>
+          <option value="oidn-small">OIDN Neural (Small 0.6 MB, View-Space)</option>
+          <option value="oidn-std">OIDN Neural (Std 1.8 MB, View-Space)</option>
+          <option value="off">Off (Raw 1-spp Path Tracer)</option>
         </select>
       </div>
 
@@ -98,7 +98,6 @@
 
     let gpu;
     try {
-      // Allocate 32 MiB for 262,267-triangle Crytek Sponza packed 2-level SAH BVH
       gpu = await RTCommon.initWebGPU(canvas, { width: 960, height: 540, tlasBufferBytes: 32 * 1024 * 1024 });
     } catch (e) {
       statusEl.innerHTML = `<span class="err">${e.message}</span>`;
@@ -114,9 +113,7 @@
 
     let scene;
     try {
-      scene = await SponzaGLTF.load(device, (msg) => {
-        statusEl.textContent = msg;
-      });
+      scene = await SponzaGLTF.load(device, (msg) => { statusEl.textContent = msg; });
     } catch (e) {
       statusEl.innerHTML = `<span class="err">${e.message}</span>`;
       return;
@@ -127,31 +124,37 @@
       format: fmt,
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
-    // Ping-pong demodulated irradiance + crisp albedo + G-Buffer + OIDN HDR/Normal textures
+
+    // Ping-pong Temporal Buffers:
+    // irradA/B: rgb = temporally accumulated demodulated irradiance, a = historyLength
+    // posA/B:   xyz = world hit position, w = linear hit.t depth
+    // normA/B:  xyz = world shading normal, w = 2nd luminance moment (for variance)
     const irradA = makeTex("rgba16float");
     const irradB = makeTex("rgba16float");
-    const albedoTex = makeTex("rgba16float"); // rgb = surface albedo (or sky if a > 0.5), a = isSky
-    const gbufTex = makeTex("rgba16float");
-    const hdrColorTex = makeTex("rgba16float");
-    const oidnNormTex = makeTex("rgba16float");
-    const denoiseA = makeTex("rgba16float");
-    const denoiseB = makeTex("rgba16float");
+    const posA   = makeTex("rgba16float");
+    const posB   = makeTex("rgba16float");
+    const normA  = makeTex("rgba16float");
+    const normB  = makeTex("rgba16float");
+    const albedoTex = makeTex("rgba16float"); // rgb = surface albedo (or sky), a = isSky
+    const denoiseA  = makeTex("rgba16float");
+    const denoiseB  = makeTex("rgba16float");
 
-    // Storage buffer holding latest OIDN Neural U-Net output (vec4<f32> per pixel)
-    const oidnOutBuf = device.createBuffer({
-      size: W * H * 16,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    // Dedicated OIDN inputs (prepared only when OIDN Neural is selected)
+    const oidnColorTex = makeTex("rgba16float");
+    const oidnNormTex  = makeTex("rgba16float");
+    const oidnOutBuf = device.createBuffer({ size: W * H * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 
-    const ptUniformBuf = device.createBuffer({ size: 16 * 8, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const atrousUniformBufs = [1, 2, 4].map((step) => {
+    // Uniforms: 12 vec4s = 192 bytes (includes previous camera basis for temporal reprojection!)
+    const ptUniformBuf = device.createBuffer({ size: 16 * 12, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const atrousUniformBufs = [1, 2, 4, 8].map((step) => {
       const b = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(b, 0, new Uint32Array([W, H, step, 0]));
       return b;
     });
+    const oidnPrepUniformBuf = device.createBuffer({ size: 16 * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const blitUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
-    // --- Pass 1: Real Crytek Sponza Multi-Bounce Path Tracer (Demodulated Irradiance Output) ---
+    // --- Pass 1: Path Tracer + Full Temporal Reprojection (SVGF) ---
     const ptShader = device.createShaderModule({
       code: `
         enable magma_ray_query;
@@ -161,26 +164,31 @@
           camFwd: vec4<f32>,
           camRight: vec4<f32>,
           camUp: vec4<f32>,
-          sunDir: vec4<f32>,  // xyz=dir, w=intensity
-          params: vec4<f32>,  // x=W, y=H, z=time, w=fov
-          cfg: vec4<u32>,     // x=sampleIdx, y=maxBounces, z=frameIdx, w=0
+          prevCamPos: vec4<f32>,
+          prevCamFwd: vec4<f32>,
+          prevCamRight: vec4<f32>,
+          prevCamUp: vec4<f32>,
+          sunDir: vec4<f32>,   // xyz=dir, w=intensity
+          params: vec4<f32>,   // x=W, y=H, z=time, w=fov
+          cfg: vec4<u32>,      // x=isMoving, y=maxBounces, z=frameIdx, w=lightChanged
           pad: vec4<u32>,
         };
 
         @group(0) @binding(0) var scene: acceleration_structure;
         @group(0) @binding(1) var prevIrrad: texture_2d<f32>;
-        @group(0) @binding(2) var nextIrrad: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(3) var albedoOut: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(4) var gbufOut: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(5) var<uniform> u: PTUniforms;
-        @group(0) @binding(6) var<storage, read> vAttr: array<vec4<f32>>;     // 2 vec4s per vert: [nx,ny,nz,u], [v,0,0,0]
-        @group(0) @binding(7) var<storage, read> indices: array<u32>;
-        @group(0) @binding(8) var<storage, read> triMatIds: array<u32>;
-        @group(0) @binding(9) var<storage, read> matParams: array<vec4<f32>>;
-        @group(0) @binding(10) var albedoArr: texture_2d_array<f32>;
-        @group(0) @binding(11) var texSamp: sampler;
-        @group(0) @binding(12) var hdrColorOut: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(13) var oidnNormOut: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(2) var prevPosT: texture_2d<f32>;
+        @group(0) @binding(3) var prevNormT: texture_2d<f32>;
+        @group(0) @binding(4) var nextIrrad: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(5) var curPosOut: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(6) var curNormOut: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(7) var albedoOut: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(8) var<uniform> u: PTUniforms;
+        @group(0) @binding(9) var<storage, read> vAttr: array<vec4<f32>>;
+        @group(0) @binding(10) var<storage, read> indices: array<u32>;
+        @group(0) @binding(11) var<storage, read> triMatIds: array<u32>;
+        @group(0) @binding(12) var<storage, read> matParams: array<vec4<f32>>;
+        @group(0) @binding(13) var albedoArr: texture_2d_array<f32>;
+        @group(0) @binding(14) var texSamp: sampler;
 
         fn pcg(v: u32) -> u32 {
           var state = v * 747796405u + 2891336453u;
@@ -191,6 +199,7 @@
           *seed = pcg(*seed);
           return f32(*seed) * (1.0 / 4294967296.0);
         }
+        fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 
         fn skyRadiance(dir: vec3<f32>, sunDir: vec3<f32>) -> vec3<f32> {
           let t = clamp(dir.y, 0.0, 1.0);
@@ -219,16 +228,18 @@
           let H = u32(u.params.y);
           if (gid.x >= W || gid.y >= H) { return; }
 
-          let sampleIdx = u.cfg.x;
+          let isMoving = u.cfg.x != 0u;
+          let lightChanged = u.cfg.w != 0u;
           var seed = pcg(gid.x + gid.y * 1973u + u.cfg.z * 9277u + 17u);
 
-          let jx = select(0.5, randF(&seed), sampleIdx > 0u);
-          let jy = select(0.5, randF(&seed), sampleIdx > 0u);
+          let jx = select(randF(&seed), 0.5, isMoving);
+          let jy = select(randF(&seed), 0.5, isMoving);
           let uv = (vec2<f32>(f32(gid.x) + jx, f32(gid.y) + jy) / vec2<f32>(u.params.x, u.params.y)) * 2.0 - 1.0;
           let aspect = u.params.x / u.params.y;
+          let fov = u.params.w;
 
           var rayOrigin = u.camPos.xyz;
-          var rayDir = normalize(u.camFwd.xyz + u.camRight.xyz * (uv.x * aspect * u.params.w) - u.camUp.xyz * (uv.y * u.params.w));
+          var rayDir = normalize(u.camFwd.xyz + u.camRight.xyz * (uv.x * aspect * fov) - u.camUp.xyz * (uv.y * fov));
           let sunDir = normalize(u.sunDir.xyz);
           let sunCol = vec3<f32>(1.0, 0.93, 0.80) * u.sunDir.w;
           let maxBounces = u.cfg.y;
@@ -236,6 +247,7 @@
           var irradiance = vec3<f32>(0.0);
           var throughput = vec3<f32>(1.0);
           var primaryAlbedo = vec3<f32>(1.0);
+          var primaryPos = vec3<f32>(0.0);
           var primaryN = vec3<f32>(0.0, 1.0, 0.0);
           var primaryDepth = 100.0;
           var isSky = 0.0;
@@ -286,9 +298,9 @@
 
             if (bounce == 0u) {
               primaryAlbedo = albedo;
+              primaryPos = hitPos;
               primaryN = worldN;
               primaryDepth = hit.t;
-              // Keep throughput = 1.0 on primary bounce so irradiance is demodulated by primaryAlbedo!
             }
 
             // Next-Event Estimation: direct sunlight with soft disk jitter
@@ -309,10 +321,7 @@
               }
             }
 
-            // Indirect GI bounce
-            if (bounce > 0u) {
-              throughput *= albedo;
-            }
+            if (bounce > 0u) { throughput *= albedo; }
             if (max(throughput.x, max(throughput.y, throughput.z)) < 0.02) { break; }
 
             let r1 = randF(&seed);
@@ -322,32 +331,81 @@
           }
 
           irradiance = min(irradiance, vec3<f32>(10.0));
-
+          let curL = luma(irradiance);
           var accum = irradiance;
-          if (sampleIdx > 0u) {
-            let prev = textureLoad(prevIrrad, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
-            accum = mix(prev, irradiance, 1.0 / f32(sampleIdx + 1u));
+          var hist = 1.0;
+          var mom2 = curL * curL;
+
+          // --- SVGF Temporal Reprojection (2x2 bilinear geometry-consistent tap) ---
+          if (isSky < 0.5 && !lightChanged && u.cfg.z > 0u) {
+            let vPrev = primaryPos - u.prevCamPos.xyz;
+            let zPrev = dot(vPrev, u.prevCamFwd.xyz);
+            if (zPrev > 0.02) {
+              let xPrev = dot(vPrev, u.prevCamRight.xyz) / (zPrev * aspect * fov);
+              let yPrev = -dot(vPrev, u.prevCamUp.xyz) / (zPrev * fov);
+              let prevUv = vec2<f32>(xPrev, yPrev) * 0.5 + 0.5;
+              if (prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0) {
+                let fPos = prevUv * vec2<f32>(u.params.x, u.params.y) - 0.5;
+                let base = vec2<i32>(floor(fPos));
+                let frac = fract(fPos);
+
+                var sumIrr = vec3<f32>(0.0);
+                var sumHist = 0.0;
+                var sumM2 = 0.0;
+                var wSum = 0.0;
+                let posThresh = max(0.08, primaryDepth * 0.035);
+
+                for (var dy: i32 = 0; dy <= 1; dy++) {
+                  for (var dx: i32 = 0; dx <= 1; dx++) {
+                    let q = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0, 0), vec2<i32>(i32(W) - 1, i32(H) - 1));
+                    let pPos = textureLoad(prevPosT, q, 0);
+                    let pNorm = textureLoad(prevNormT, q, 0);
+                    if (pPos.w < 90.0 && dot(primaryN, pNorm.xyz) > 0.88 && length(primaryPos - pPos.xyz) < posThresh) {
+                      let bx = select(1.0 - frac.x, frac.x, dx == 1);
+                      let by = select(1.0 - frac.y, frac.y, dy == 1);
+                      let bw = bx * by;
+                      let pIrr = textureLoad(prevIrrad, q, 0);
+                      sumIrr += pIrr.rgb * bw;
+                      sumHist += pIrr.a * bw;
+                      sumM2 += pNorm.w * bw;
+                      wSum += bw;
+                    }
+                  }
+                }
+
+                if (wSum > 0.05) {
+                  let prevCol = sumIrr / wSum;
+                  let prevH = sumHist / wSum;
+                  let prevM2 = sumM2 / wSum;
+                  // Cap history during camera motion so lighting responds fast without ghosting
+                  let maxH = select(256.0, 14.0, isMoving);
+                  hist = min(prevH + 1.0, maxH);
+                  let alpha = max(select(0.004, 0.09, isMoving), 1.0 / hist);
+                  accum = mix(prevCol, irradiance, alpha);
+                  mom2 = mix(prevM2, curL * curL, alpha);
+                }
+              }
+            }
           }
 
           let ip = vec2<i32>(i32(gid.x), i32(gid.y));
-          let hdrCol = select(primaryAlbedo * accum, primaryAlbedo, isSky > 0.5);
-          textureStore(nextIrrad, ip, vec4<f32>(accum, 1.0));
+          textureStore(nextIrrad, ip, vec4<f32>(accum, hist));
+          textureStore(curPosOut, ip, vec4<f32>(primaryPos, primaryDepth));
+          textureStore(curNormOut, ip, vec4<f32>(primaryN, mom2));
           textureStore(albedoOut, ip, vec4<f32>(primaryAlbedo, isSky));
-          textureStore(gbufOut, ip, vec4<f32>(primaryN, primaryDepth));
-          textureStore(hdrColorOut, ip, vec4<f32>(max(hdrCol, vec3<f32>(0.0)), 1.0));
-          textureStore(oidnNormOut, ip, vec4<f32>(primaryN * 0.5 + 0.5, 1.0));
         }
       `,
     });
 
-    // --- Pass 2: Edge-Stopping À-Trous Wavelet Denoiser on Demodulated Irradiance ---
+    // --- Pass 2: Variance-Guided Edge-Stopping À-Trous Wavelet Denoiser (SVGF) ---
     const atrousShader = device.createShaderModule({
       code: `
         struct AtrousU { W: u32, H: u32, step: u32, pad: u32 };
-        @group(0) @binding(0) var inCol: texture_2d<f32>;
-        @group(0) @binding(1) var gbuf: texture_2d<f32>;
-        @group(0) @binding(2) var outCol: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(3) var<uniform> u: AtrousU;
+        @group(0) @binding(0) var inIrrad: texture_2d<f32>;
+        @group(0) @binding(1) var posT: texture_2d<f32>;
+        @group(0) @binding(2) var normT: texture_2d<f32>;
+        @group(0) @binding(3) var outIrrad: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(4) var<uniform> u: AtrousU;
 
         fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 
@@ -355,19 +413,30 @@
         fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (gid.x >= u.W || gid.y >= u.H) { return; }
           let p = vec2<i32>(i32(gid.x), i32(gid.y));
-          let c0 = textureLoad(inCol, p, 0).rgb;
-          let g0 = textureLoad(gbuf, p, 0);
-          let n0 = g0.xyz;
-          let z0 = g0.w;
+          let c0 = textureLoad(inIrrad, p, 0);
+          let p0 = textureLoad(posT, p, 0);
+          let n0 = textureLoad(normT, p, 0);
+          let z0 = p0.w;
 
           if (z0 > 90.0) {
-            textureStore(outCol, p, vec4<f32>(c0, 1.0));
+            textureStore(outIrrad, p, c0);
             return;
           }
 
-          let l0 = luma(c0);
+          let hist = max(c0.a, 1.0);
+          // Once converged on static camera (> 64 spp), skip spatial blur for razor-sharp detail
+          if (hist > 64.0) {
+            textureStore(outIrrad, p, c0);
+            return;
+          }
+
+          let l0 = luma(c0.rgb);
+          let variance = max(0.0, n0.w - l0 * l0);
+          // Stronger edge tolerance when history is low (motion / disocclusion)
+          let sigmaL = sqrt(variance) * 2.4 + (0.65 / sqrt(hist)) + 0.08;
+
           let kernel = array<f32, 3>(1.0, 2.0 / 3.0, 1.0 / 6.0);
-          var sum = c0;
+          var sum = c0.rgb;
           var wSum = 1.0;
           let step = i32(u.step);
 
@@ -375,14 +444,15 @@
             for (var dx: i32 = -2; dx <= 2; dx++) {
               if (dx == 0 && dy == 0) { continue; }
               let q = clamp(p + vec2<i32>(dx * step, dy * step), vec2<i32>(0, 0), vec2<i32>(i32(u.W) - 1, i32(u.H) - 1));
-              let cq = textureLoad(inCol, q, 0).rgb;
-              let gq = textureLoad(gbuf, q, 0);
+              let cq = textureLoad(inIrrad, q, 0).rgb;
+              let pq = textureLoad(posT, q, 0);
+              let nq = textureLoad(normT, q, 0);
 
-              let wN = pow(max(0.0, dot(n0, gq.xyz)), 64.0);
-              let dz = abs(z0 - gq.w) / (max(z0, 0.2) * 0.08 + 0.02);
+              let wN = pow(max(0.0, dot(n0.xyz, nq.xyz)), 64.0);
+              let dz = abs(z0 - pq.w) / (max(z0, 0.2) * 0.08 + 0.03);
               let wZ = exp(-dz * dz);
-              let dl = abs(l0 - luma(cq)) / (l0 * 0.35 + 0.20);
-              let wL = exp(-dl * dl * 0.8);
+              let dl = abs(l0 - luma(cq)) / sigmaL;
+              let wL = exp(-dl * dl * 0.5);
 
               let kW = kernel[abs(dx)] * kernel[abs(dy)];
               let w = kW * wN * wZ * wL;
@@ -390,7 +460,43 @@
               wSum += w;
             }
           }
-          textureStore(outCol, p, vec4<f32>(sum / wSum, 1.0));
+          textureStore(outIrrad, p, vec4<f32>(sum / wSum, hist));
+        }
+      `,
+    });
+
+    // --- Pass 2b: OIDN Input Prep (Pre-scaled HDR color + View-Space Normals in [0,1]) ---
+    const oidnPrepShader = device.createShaderModule({
+      code: `
+        struct PrepU {
+          camRight: vec4<f32>,
+          camUp: vec4<f32>,
+          camFwd: vec4<f32>,
+          params: vec4<f32>, // x=W, y=H, z=exposure, w=0
+        };
+        @group(0) @binding(0) var irradT: texture_2d<f32>;
+        @group(0) @binding(1) var albedoT: texture_2d<f32>;
+        @group(0) @binding(2) var normT: texture_2d<f32>;
+        @group(0) @binding(3) var outColor: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(4) var outNorm: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(5) var<uniform> u: PrepU;
+
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+          if (gid.x >= u32(u.params.x) || gid.y >= u32(u.params.y)) { return; }
+          let p = vec2<i32>(i32(gid.x), i32(gid.y));
+          let irr = textureLoad(irradT, p, 0).rgb;
+          let alb = textureLoad(albedoT, p, 0);
+          let wn  = textureLoad(normT, p, 0).xyz;
+          let hdr = select(alb.rgb * irr, alb.rgb, alb.a > 0.5) * u.params.z;
+          // Transform world normal to camera/view space for OIDN!
+          let vn = normalize(vec3<f32>(
+            dot(wn, u.camRight.xyz),
+            dot(wn, u.camUp.xyz),
+            dot(wn, -u.camFwd.xyz)
+          ));
+          textureStore(outColor, p, vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0));
+          textureStore(outNorm, p, vec4<f32>(vn * 0.5 + 0.5, 1.0));
         }
       `,
     });
@@ -398,7 +504,7 @@
     // --- Pass 3: Remodulate Crisp Albedo * Denoised Irradiance OR OIDN Neural Output + ACES ---
     const blitShader = device.createShaderModule({
       code: `
-        struct BlitU { exposure: f32, splitX: f32, denoiseBlend: f32, useOidn: f32, W: f32, H: f32, p0: f32, p1: f32 };
+        struct BlitU { exposure: f32, splitX: f32, useSvgf: f32, useOidn: f32, W: f32, H: f32, p0: f32, p1: f32 };
         @group(0) @binding(0) var samp: sampler;
         @group(0) @binding(1) var rawIrrad: texture_2d<f32>;
         @group(0) @binding(2) var denIrrad: texture_2d<f32>;
@@ -418,21 +524,18 @@
           let alb = textureSample(albedoT, samp, inp.uv);
           let rawI = textureSample(rawIrrad, samp, inp.uv).rgb;
           let denI = textureSample(denIrrad, samp, inp.uv).rgb;
-          let rawHdr = select(alb.rgb * rawI, alb.rgb, alb.a > 0.5);
-          var hdr = rawHdr;
+          var hdr = select(alb.rgb * rawI, alb.rgb, alb.a > 0.5) * u.exposure;
           let inLeft = inp.uv.x <= u.splitX;
           if (inLeft && u.useOidn > 0.5) {
             let px = clamp(u32(inp.uv.x * u.W), 0u, u32(u.W) - 1u);
             let py = clamp(u32(inp.uv.y * u.H), 0u, u32(u.H) - 1u);
             hdr = max(oidnOut[py * u32(u.W) + px].rgb, vec3<f32>(0.0));
-          } else if (inLeft && u.denoiseBlend > 0.01) {
-            let light = mix(rawI, denI, u.denoiseBlend);
-            hdr = select(alb.rgb * light, alb.rgb, alb.a > 0.5);
+          } else if (inLeft && u.useSvgf > 0.5) {
+            hdr = select(alb.rgb * denI, alb.rgb, alb.a > 0.5) * u.exposure;
           }
-          hdr *= u.exposure;
           let mapped = (hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14);
           var col = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-          if ((u.useOidn > 0.5 || u.denoiseBlend > 0.01) && u.splitX > 0.01 && u.splitX < 0.99 && abs(inp.uv.x - u.splitX) < 0.002) {
+          if ((u.useOidn > 0.5 || u.useSvgf > 0.5) && u.splitX > 0.01 && u.splitX < 0.99 && abs(inp.uv.x - u.splitX) < 0.002) {
             col = vec3<f32>(0.45, 0.75, 1.0);
           }
           return vec4<f32>(col, 1.0);
@@ -446,77 +549,97 @@
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {} },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { viewDimension: "2d-array" } },
-        { binding: 11, visibility: GPUShaderStage.COMPUTE, sampler: {} },
-        { binding: 12, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        { binding: 13, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 13, visibility: GPUShaderStage.COMPUTE, texture: { viewDimension: "2d-array" } },
+        { binding: 14, visibility: GPUShaderStage.COMPUTE, sampler: {} },
       ],
     });
     const ptPipe = device.createComputePipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [ptBgl] }),
       compute: { module: ptShader, entryPoint: "main" },
     });
-    const makePtBg = (prevT, nextT) => device.createBindGroup({
+    const makePtBg = (pIrr, pPos, pNrm, nIrr, cPos, cNrm) => device.createBindGroup({
       layout: ptBgl,
       entries: [
         { binding: 0, resource: scene.tlas },
-        { binding: 1, resource: prevT.createView() },
-        { binding: 2, resource: nextT.createView() },
-        { binding: 3, resource: albedoTex.createView() },
-        { binding: 4, resource: gbufTex.createView() },
-        { binding: 5, resource: { buffer: ptUniformBuf } },
-        { binding: 6, resource: { buffer: scene.vAttrBuf } },
-        { binding: 7, resource: { buffer: scene.idxAttrBuf } },
-        { binding: 8, resource: { buffer: scene.triMatBuf } },
-        { binding: 9, resource: { buffer: scene.matBuf } },
-        { binding: 10, resource: scene.texArray.createView({ dimension: "2d-array" }) },
-        { binding: 11, resource: texSamp },
-        { binding: 12, resource: hdrColorTex.createView() },
-        { binding: 13, resource: oidnNormTex.createView() },
+        { binding: 1, resource: pIrr.createView() },
+        { binding: 2, resource: pPos.createView() },
+        { binding: 3, resource: pNrm.createView() },
+        { binding: 4, resource: nIrr.createView() },
+        { binding: 5, resource: cPos.createView() },
+        { binding: 6, resource: cNrm.createView() },
+        { binding: 7, resource: albedoTex.createView() },
+        { binding: 8, resource: { buffer: ptUniformBuf } },
+        { binding: 9, resource: { buffer: scene.vAttrBuf } },
+        { binding: 10, resource: { buffer: scene.idxAttrBuf } },
+        { binding: 11, resource: { buffer: scene.triMatBuf } },
+        { binding: 12, resource: { buffer: scene.matBuf } },
+        { binding: 13, resource: scene.texArray.createView({ dimension: "2d-array" }) },
+        { binding: 14, resource: texSamp },
       ],
     });
-    const ptBg0 = makePtBg(irradA, irradB);
-    const ptBg1 = makePtBg(irradB, irradA);
+    const ptBg0 = makePtBg(irradA, posA, normA, irradB, posB, normB);
+    const ptBg1 = makePtBg(irradB, posB, normB, irradA, posA, normA);
 
     const atrousBgl = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
       ],
     });
     const atrousPipe = device.createComputePipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [atrousBgl] }),
       compute: { module: atrousShader, entryPoint: "main" },
     });
-    const makeAtrousBg = (inT, outT, uBuf) => device.createBindGroup({
-      layout: atrousBgl,
+    const makeAtrousSet = (srcIrr, curPos, curNrm) => [
+      device.createBindGroup({ layout: atrousBgl, entries: [{ binding: 0, resource: srcIrr.createView() },   { binding: 1, resource: curPos.createView() }, { binding: 2, resource: curNrm.createView() }, { binding: 3, resource: denoiseA.createView() }, { binding: 4, resource: { buffer: atrousUniformBufs[0] } }] }),
+      device.createBindGroup({ layout: atrousBgl, entries: [{ binding: 0, resource: denoiseA.createView() }, { binding: 1, resource: curPos.createView() }, { binding: 2, resource: curNrm.createView() }, { binding: 3, resource: denoiseB.createView() }, { binding: 4, resource: { buffer: atrousUniformBufs[1] } }] }),
+      device.createBindGroup({ layout: atrousBgl, entries: [{ binding: 0, resource: denoiseB.createView() }, { binding: 1, resource: curPos.createView() }, { binding: 2, resource: curNrm.createView() }, { binding: 3, resource: denoiseA.createView() }, { binding: 4, resource: { buffer: atrousUniformBufs[2] } }] }),
+      device.createBindGroup({ layout: atrousBgl, entries: [{ binding: 0, resource: denoiseA.createView() }, { binding: 1, resource: curPos.createView() }, { binding: 2, resource: curNrm.createView() }, { binding: 3, resource: denoiseB.createView() }, { binding: 4, resource: { buffer: atrousUniformBufs[3] } }] }),
+    ];
+    const atrousSet0 = makeAtrousSet(irradB, posB, normB);
+    const atrousSet1 = makeAtrousSet(irradA, posA, normA);
+
+    const oidnPrepBgl = device.createBindGroupLayout({
       entries: [
-        { binding: 0, resource: inT.createView() },
-        { binding: 1, resource: gbufTex.createView() },
-        { binding: 2, resource: outT.createView() },
-        { binding: 3, resource: { buffer: uBuf } },
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
       ],
     });
-    const atrousSet0 = [
-      makeAtrousBg(irradB, denoiseA, atrousUniformBufs[0]),
-      makeAtrousBg(denoiseA, denoiseB, atrousUniformBufs[1]),
-      makeAtrousBg(denoiseB, denoiseA, atrousUniformBufs[2]),
-    ];
-    const atrousSet1 = [
-      makeAtrousBg(irradA, denoiseA, atrousUniformBufs[0]),
-      makeAtrousBg(denoiseA, denoiseB, atrousUniformBufs[1]),
-      makeAtrousBg(denoiseB, denoiseA, atrousUniformBufs[2]),
-    ];
+    const oidnPrepPipe = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [oidnPrepBgl] }),
+      compute: { module: oidnPrepShader, entryPoint: "main" },
+    });
+    const makePrepBg = (srcIrr, curNrm) => device.createBindGroup({
+      layout: oidnPrepBgl,
+      entries: [
+        { binding: 0, resource: srcIrr.createView() },
+        { binding: 1, resource: albedoTex.createView() },
+        { binding: 2, resource: curNrm.createView() },
+        { binding: 3, resource: oidnColorTex.createView() },
+        { binding: 4, resource: oidnNormTex.createView() },
+        { binding: 5, resource: { buffer: oidnPrepUniformBuf } },
+      ],
+    });
+    const oidnPrepBg0 = makePrepBg(irradB, normB);
+    const oidnPrepBg1 = makePrepBg(irradA, normA);
 
     const blitPipe = device.createRenderPipeline({
       layout: "auto",
@@ -530,7 +653,7 @@
       entries: [
         { binding: 0, resource: linearSamp },
         { binding: 1, resource: rawT.createView() },
-        { binding: 2, resource: denoiseA.createView() },
+        { binding: 2, resource: denoiseB.createView() }, // 4th À-Trous pass writes to denoiseB
         { binding: 3, resource: albedoTex.createView() },
         { binding: 4, resource: { buffer: blitUniformBuf } },
         { binding: 5, resource: { buffer: oidnOutBuf } },
@@ -539,18 +662,13 @@
     const blitBg0 = makeBlitBg(irradB);
     const blitBg1 = makeBlitBg(irradA);
 
-    // --- Lazy OIDN Neural U-Net Controller (oidn-webgpu@0.6.1, GPU-to-GPU zero CPU readback) ---
+    // --- Lazy OIDN Neural U-Net Controller (View-Space Normals + Exposure-Scaled HDR) ---
     const OIDN_WEIGHTS = {
       "oidn-small": "https://cdn.jsdelivr.net/gh/pissang/oidn-webgpu@main/weights/rt_hdr_alb_nrm_small.tza",
       "oidn-std":   "https://cdn.jsdelivr.net/gh/pissang/oidn-webgpu@main/weights/rt_hdr_alb_nrm.tza",
     };
     const oidnCache = new Map();
-    let oidnMod = null;
-    let oidnActiveModel = null;
-    let oidnRunning = false;
-    let oidnHasOutput = false;
-    let oidnAbort = null;
-    let oidnLastSpp = -1;
+    let oidnMod = null, oidnRunning = false, oidnHasOutput = false, oidnAbort = null;
 
     async function ensureOidn(key) {
       if (oidnCache.has(key)) return oidnCache.get(key);
@@ -563,21 +681,19 @@
         return unet;
       } catch (err) {
         oidnStatusEl.textContent = `OIDN load error: ${err.message}`;
-        console.error("OIDN init failed:", err);
         return null;
       }
     }
 
-    function triggerOidnPass(key, curSpp) {
+    function triggerOidnPass(key) {
       const unet = oidnCache.get(key);
       if (!unet || oidnRunning) return;
       oidnRunning = true;
-      oidnLastSpp = curSpp;
       const tStart = performance.now();
       oidnAbort = unet.tileExecute({
-        color:  { data: hdrColorTex, width: W, height: H },
-        albedo: { data: albedoTex,   width: W, height: H },
-        normal: { data: oidnNormTex, width: W, height: H },
+        color:  { data: oidnColorTex, width: W, height: H },
+        albedo: { data: albedoTex,    width: W, height: H },
+        normal: { data: oidnNormTex,  width: W, height: H },
         wholeImage: true,
         done(out) {
           if (out && out.data) {
@@ -585,16 +701,13 @@
             copyEnc.copyBufferToBuffer(out.data, 0, oidnOutBuf, 0, W * H * 16);
             device.queue.submit([copyEnc.finish()]);
             oidnHasOutput = true;
-            const ms = Math.round(performance.now() - tStart);
-            oidnStatusEl.textContent = `OIDN Neural (${key === "oidn-small" ? "Small" : "Std"}): ${ms} ms @ ${curSpp} spp`;
+            oidnStatusEl.textContent = `OIDN Neural (${key === "oidn-small" ? "Small" : "Std"}): ${Math.round(performance.now() - tStart)} ms`;
           }
-          oidnRunning = false;
-          oidnAbort = null;
+          oidnRunning = false; oidnAbort = null;
         },
         error(err) {
           oidnStatusEl.textContent = `OIDN error: ${err?.message || err}`;
-          oidnRunning = false;
-          oidnAbort = null;
+          oidnRunning = false; oidnAbort = null;
         },
       });
     }
@@ -603,42 +716,32 @@
       const m = denoiseModeEl.value;
       if (oidnAbort) { oidnAbort(); oidnAbort = null; oidnRunning = false; }
       oidnHasOutput = false;
-      oidnLastSpp = -1;
-      if (m === "oidn-small" || m === "oidn-std") {
-        oidnActiveModel = m;
-        await ensureOidn(m);
-      } else {
-        oidnActiveModel = null;
-        oidnStatusEl.textContent = "";
-      }
+      if (m === "oidn-small" || m === "oidn-std") await ensureOidn(m);
+      else oidnStatusEl.textContent = "";
     };
 
-    // Camera presets inside real Khronos Crytek Sponza (scale 0.008, X in [-11, 10], Y in [0, 10], Z in [-5, 5])
     const presets = [
-      { pos: [-9.2, 1.85, -0.35], yaw: 1.57, pitch: 0.06 },   // Grand Atrium Hall
-      { pos: [-5.5, 2.30,  2.10], yaw: 2.05, pitch: 0.14 },   // Hanging Banners & Arches
-      { pos: [-8.0, 5.20, -3.50], yaw: 1.15, pitch: -0.22 },  // Upper Gallery Balcony
-      { pos: [ 7.2, 1.90, -0.20], yaw: 1.57, pitch: 0.04 },   // Lion Head Relief (East wall)
+      { pos: [-9.2, 1.85, -0.35], yaw: 1.57, pitch: 0.06 },
+      { pos: [-5.5, 2.30,  2.10], yaw: 2.05, pitch: 0.14 },
+      { pos: [-8.0, 5.20, -3.50], yaw: 1.15, pitch: -0.22 },
+      { pos: [ 7.2, 1.90, -0.20], yaw: 1.57, pitch: 0.04 },
     ];
     let camPos = [...presets[0].pos], yaw = presets[0].yaw, pitch = presets[0].pitch;
-    let sampleIdx = 0, frameCounter = 0, ping = 0;
+    let prevCam = null;
+    let lightDirty = true, frameCounter = 0, ping = 0, staticFrames = 0;
 
-    const resetAccum = () => {
-      sampleIdx = 0;
-      oidnLastSpp = -1;
-    };
     camPresetEl.onchange = () => {
       const p = presets[parseInt(camPresetEl.value, 10)];
       camPos = [...p.pos]; yaw = p.yaw; pitch = p.pitch;
-      resetAccum();
+      lightDirty = true; staticFrames = 0;
     };
-    sunElevEl.oninput = () => { document.getElementById("sunElev-val").textContent = `${sunElevEl.value}°`; resetAccum(); };
-    sunAzimEl.oninput = () => { document.getElementById("sunAzim-val").textContent = `${sunAzimEl.value}°`; resetAccum(); };
-    bouncesEl.oninput = () => { document.getElementById("bounces-val").textContent = bouncesEl.value; resetAccum(); };
+    sunElevEl.oninput = () => { document.getElementById("sunElev-val").textContent = `${sunElevEl.value}°`; lightDirty = true; staticFrames = 0; };
+    sunAzimEl.oninput = () => { document.getElementById("sunAzim-val").textContent = `${sunAzimEl.value}°`; lightDirty = true; staticFrames = 0; };
+    bouncesEl.oninput = () => { document.getElementById("bounces-val").textContent = bouncesEl.value; lightDirty = true; staticFrames = 0; };
     exposureEl.oninput = () => { document.getElementById("exposure-val").textContent = Number(exposureEl.value).toFixed(2); };
     splitEl.oninput = () => { document.getElementById("split-val").textContent = `${splitEl.value}%`; };
 
-    let dragging = false, lastX = 0, lastY = 0;
+    let dragging = false, lastX = 0, lastY = 0, camMoved = false;
     canvas.addEventListener("pointerdown", (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
     window.addEventListener("pointerup", () => { dragging = false; });
     window.addEventListener("pointermove", (e) => {
@@ -646,13 +749,13 @@
       yaw += (e.clientX - lastX) * 0.005;
       pitch = Math.max(-1.2, Math.min(1.2, pitch - (e.clientY - lastY) * 0.005));
       lastX = e.clientX; lastY = e.clientY;
-      resetAccum();
+      camMoved = true;
     });
     canvas.addEventListener("wheel", (e) => {
       const fx = Math.sin(yaw) * Math.cos(pitch), fy = Math.sin(pitch), fz = Math.cos(yaw) * Math.cos(pitch);
       const step = -e.deltaY * 0.004;
       camPos[0] += fx * step; camPos[1] += fy * step; camPos[2] += fz * step;
-      resetAccum();
+      camMoved = true;
     }, { passive: true });
 
     const keys = new Set();
@@ -663,10 +766,9 @@
       ? `<span class="ok">HARDWARE</span> — DXR 1.1 Sponza (${scene.bvhMs}ms BVH)`
       : `<span class="sw">SOFTWARE-BVH</span> — SAH BVH Sponza (${scene.bvhMs}ms BVH)`;
 
-    const uData = new ArrayBuffer(16 * 8);
+    const uData = new ArrayBuffer(16 * 12);
     const uF32 = new Float32Array(uData);
     const uU32 = new Uint32Array(uData);
-
     let frames = 0, lastFpsTime = performance.now(), lastNow = performance.now();
 
     function frame(now) {
@@ -684,47 +786,55 @@
       const uz = rx * fy - ry * fx;
 
       const spd = 4.0 * dt;
-      let moved = false;
+      let moved = camMoved;
+      camMoved = false;
       if (keys.has("KeyW")) { camPos[0] += fx * spd; camPos[1] += fy * spd; camPos[2] += fz * spd; moved = true; }
       if (keys.has("KeyS")) { camPos[0] -= fx * spd; camPos[1] -= fy * spd; camPos[2] -= fz * spd; moved = true; }
       if (keys.has("KeyD")) { camPos[0] += rx * spd; camPos[2] += rz * spd; moved = true; }
       if (keys.has("KeyA")) { camPos[0] -= rx * spd; camPos[2] -= rz * spd; moved = true; }
       if (keys.has("KeyE")) { camPos[1] += spd; moved = true; }
       if (keys.has("KeyQ")) { camPos[1] -= spd; moved = true; }
-      if (moved) resetAccum();
+
+      const curCam = { pos: [...camPos], fwd: [fx, fy, fz], right: [rx, ry, rz], up: [ux, uy, uz] };
+      if (!prevCam) prevCam = curCam;
+      if (moved) staticFrames = 0; else staticFrames = Math.min(staticFrames + 1, 256);
 
       const elev = (parseFloat(sunElevEl.value) * Math.PI) / 180;
       const azim = (parseFloat(sunAzimEl.value) * Math.PI) / 180;
       const sdx = Math.sin(azim) * Math.cos(elev);
       const sdy = Math.sin(elev);
       const sdz = Math.cos(azim) * Math.cos(elev);
+      const expVal = parseFloat(exposureEl.value);
 
       uF32.set([
-        camPos[0], camPos[1], camPos[2], 0,
-        fx, fy, fz, 0,
-        rx, ry, rz, 0,
-        ux, uy, uz, 0,
+        ...curCam.pos, 0,
+        ...curCam.fwd, 0,
+        ...curCam.right, 0,
+        ...curCam.up, 0,
+        ...prevCam.pos, 0,
+        ...prevCam.fwd, 0,
+        ...prevCam.right, 0,
+        ...prevCam.up, 0,
         sdx, sdy, sdz, 12.5,
         W, H, now * 0.001, 0.62,
       ], 0);
-      uU32[24] = sampleIdx;
-      uU32[25] = parseInt(bouncesEl.value, 10);
-      uU32[26] = frameCounter++;
-      uU32[27] = 0;
+      uU32[40] = moved ? 1 : 0;
+      uU32[41] = parseInt(bouncesEl.value, 10);
+      uU32[42] = frameCounter++;
+      uU32[43] = lightDirty ? 1 : 0;
+      lightDirty = false;
       device.queue.writeBuffer(ptUniformBuf, 0, uData);
 
       const dMode = denoiseModeEl.value;
       const isOidnMode = dMode === "oidn-small" || dMode === "oidn-std";
-      const useOidnNow = isOidnMode && oidnHasOutput;
-      // During motion or before first OIDN result arrives, fall back to fast À-Trous
-      const denoiseBlend =
-        dMode === "atrous" ? Math.max(0.0, 1.0 - sampleIdx / 48.0) :
-        (isOidnMode && !useOidnNow) ? Math.max(0.0, 1.0 - sampleIdx / 48.0) : 0.0;
+      // During active motion in OIDN mode, show real-time SVGF so camera feels instant 120 FPS; show OIDN as soon as ready
+      const useOidnNow = isOidnMode && oidnHasOutput && !moved;
+      const useSvgfNow = dMode === "svgf" || (isOidnMode && !useOidnNow);
 
       device.queue.writeBuffer(blitUniformBuf, 0, new Float32Array([
-        parseFloat(exposureEl.value),
+        expVal,
         parseFloat(splitEl.value) / 100.0,
-        denoiseBlend,
+        useSvgfNow ? 1.0 : 0.0,
         useOidnNow ? 1.0 : 0.0,
         W, H, 0.0, 0.0,
       ]));
@@ -732,21 +842,37 @@
       const enc = device.createCommandEncoder();
       const wgX = Math.ceil(W / 8), wgY = Math.ceil(H / 8);
 
+      // 1. Path Tracing + Temporal Reprojection
       const cpass = enc.beginComputePass();
       cpass.setPipeline(ptPipe);
       cpass.setBindGroup(0, ping === 0 ? ptBg0 : ptBg1);
       cpass.dispatchWorkgroups(wgX, wgY);
 
-      if (denoiseBlend > 0.01) {
+      // 2. Variance-Guided 4-Pass À-Trous Wavelet Denoiser (120 FPS real-time!)
+      if (useSvgfNow) {
         const set = ping === 0 ? atrousSet0 : atrousSet1;
         cpass.setPipeline(atrousPipe);
-        for (let k = 0; k < 3; k++) {
+        for (let k = 0; k < 4; k++) {
           cpass.setBindGroup(0, set[k]);
           cpass.dispatchWorkgroups(wgX, wgY);
         }
       }
+
+      // 2b. Prepare View-Space Normals + Exposure-Scaled HDR for OIDN when active
+      if (isOidnMode && !oidnRunning && oidnCache.has(dMode)) {
+        device.queue.writeBuffer(oidnPrepUniformBuf, 0, new Float32Array([
+          ...curCam.right, 0,
+          ...curCam.up, 0,
+          ...curCam.fwd, 0,
+          W, H, expVal, 0,
+        ]));
+        cpass.setPipeline(oidnPrepPipe);
+        cpass.setBindGroup(0, ping === 0 ? oidnPrepBg0 : oidnPrepBg1);
+        cpass.dispatchWorkgroups(wgX, wgY);
+      }
       cpass.end();
 
+      // 3. Tone mapping + split-screen blit
       const rpass = enc.beginRenderPass({
         colorAttachments: [{
           view: ctx.getCurrentTexture().createView(),
@@ -762,20 +888,17 @@
 
       device.queue.submit([enc.finish()]);
 
-      ping ^= 1;
-      sampleIdx = Math.min(sampleIdx + 1, 256);
-
-      // Continuous real-time OIDN Neural U-Net denoising (runs every frame, including during camera movement!)
       if (isOidnMode && oidnCache.has(dMode) && !oidnRunning) {
-        if (dragging || moved || sampleIdx !== oidnLastSpp) {
-          triggerOidnPass(dMode, sampleIdx);
-        }
+        triggerOidnPass(dMode);
       }
+
+      prevCam = curCam;
+      ping ^= 1;
 
       frames++;
       if (now - lastFpsTime >= 500) {
         const fps = Math.round((frames * 1000) / (now - lastFpsTime));
-        statsEl.textContent = `${W}×${H} • ${fps} FPS • ${sampleIdx} spp • ${scene.triCount.toLocaleString()} tris`;
+        statsEl.textContent = `${W}×${H} • ${fps} FPS • ${scene.triCount.toLocaleString()} tris • SVGF Temporal`;
         frames = 0;
         lastFpsTime = now;
       }
