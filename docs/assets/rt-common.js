@@ -184,7 +184,17 @@ window.RTCommon = (function () {
     if (!adapter) throw new Error("No WebGPU adapter found.");
     const nativeCapable = adapter.features.has("ray-query");
     const useHardware = !forceSoftware && nativeCapable;
-    const device = await adapter.requestDevice(useHardware ? { requiredFeatures: ["ray-query"] } : {});
+    const reqFeatures = [];
+    if (useHardware) reqFeatures.push("ray-query");
+    if (adapter.features.has("shader-f16")) reqFeatures.push("shader-f16");
+    const reqLimits = {};
+    if (adapter.limits && adapter.limits.maxStorageTexturesPerShaderStage >= 5) {
+      reqLimits.maxStorageTexturesPerShaderStage = Math.min(8, adapter.limits.maxStorageTexturesPerShaderStage);
+    }
+    const devDesc = {};
+    if (reqFeatures.length) devDesc.requiredFeatures = reqFeatures;
+    if (Object.keys(reqLimits).length) devDesc.requiredLimits = reqLimits;
+    const device = await adapter.requestDevice(devDesc);
     const { mode } = installMagmaRayQueryShim(device, {
       forceSoftware: !useHardware,
       tlasBufferBytes: opts.tlasBufferBytes || 6 * 1024 * 1024,
