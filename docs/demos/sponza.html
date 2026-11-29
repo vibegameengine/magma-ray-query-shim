@@ -95,6 +95,11 @@
         <input id="split" type="range" min="0" max="100" step="1" value="100">
       </div>
 
+      <div class="ctrl">
+        <div class="ctrl-row"><label for="sharpness">RCAS Sharpness</label><span class="val" id="sharpness-val">0.70</span></div>
+        <input id="sharpness" type="range" min="0.00" max="1.00" step="0.05" value="0.70">
+      </div>
+
       <div class="panel-sep"></div>
       <div class="ctrl-row">
         <label class="toggle-label"><input type="checkbox" id="forceSw"> Force Software BVH</label>
@@ -123,16 +128,22 @@
     const cinematicEl = document.getElementById("cinematic");
     const denoiseEl = document.getElementById("denoise");
     const splitEl = document.getElementById("split");
+    const sharpnessEl = document.getElementById("sharpness");
     const forceSwEl = document.getElementById("forceSw");
+
+    // TAAU: Render Path Tracing + Falcor SVGF at 960x540 (~85 FPS),
+    // temporally upsample + Catmull-Rom + AMD RCAS sharpen to native 1920x1080!
+    const W = 960, H = 540;
+    const outW = 1920, outH = 1080;
 
     let gpu;
     try {
-      gpu = await RTCommon.initWebGPU(canvas, { width: 960, height: 540, tlasBufferBytes: 32 * 1024 * 1024 });
+      gpu = await RTCommon.initWebGPU(canvas, { width: outW, height: outH, tlasBufferBytes: 32 * 1024 * 1024 });
     } catch (e) {
       statusEl.innerHTML = `<span class="err">${e.message}</span>`;
       return;
     }
-    const { device, ctx, format, mode, nativeCapable, W, H } = gpu;
+    const { device, ctx, format, mode, nativeCapable } = gpu;
     RTCommon.wireSoftwareToggle(forceSwEl, mode, nativeCapable);
 
     device.addEventListener("uncapturederror", (e) => {
@@ -157,8 +168,8 @@
     }
     renderStarted = true;
 
-    const makeTex = (fmt) => device.createTexture({
-      size: [W, H],
+    const makeTex = (fmt, w = W, h = H) => device.createTexture({
+      size: [w, h],
       format: fmt,
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
@@ -188,10 +199,10 @@
     const rawIndTex = makeTex("rgba16float");
     const filtA = makeTex("rgba16float");
     const filtB = makeTex("rgba16float");
-    // Round 6 (Proper Karis 2014 TAA): un-jittered history buffer of tone-mapped final image
-    const curLdrTex = makeTex("rgba16float");
-    const taaA = makeTex("rgba16float");
-    const taaB = makeTex("rgba16float");
+    // Full-Resolution TAAU (1920x1080) history ping-pong buffers + 540p composed LDR
+    const curLdrTex = makeTex("rgba16float", W, H);
+    const taaA = makeTex("rgba16float", outW, outH);
+    const taaB = makeTex("rgba16float", outW, outH);
 
     const ptUniformBuf = device.createBuffer({ size: 16 * 12, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const fmUniformBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -202,7 +213,8 @@
       return b;
     });
     const composeUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const taaUniformBuf = device.createBuffer({ size: 16 * 6, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const taaUniformBuf = device.createBuffer({ size: 16 * 7, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const blitUniformBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     // =========================================================================
     // PASS 1: GGX PBR Path Tracer + R2/IGN Sampling + Canonical Falcor SVGFReproject
@@ -1022,8 +1034,11 @@
     });
 
     // =========================================================================
-    // PASS 5: Brian Karis (SIGGRAPH 2014) TAA Resolve with 3x3 YCoCg Variance Clipping
-    // Eliminates stair-stepping/aliasing on arch, balcony, chain, and foliage edges!
+    // PASS 5: Full-Res TAAU (Temporal Anti-Aliasing Upsampling 960x540 -> 1920x1080)
+    // - 5-tap Catmull-Rom bicubic history sampling (Jimenez / Karis 2014)
+    // - Blackman-Harris sub-pixel sample reconstruction + coverage weighting (UE4/UE5 TSR)
+    // - Closest-depth 3x3 motion-vector dilation (zero silhouette ghosting)
+    // - YCoCg Variance Clip-to-AABB (Salvi 2016 / Playdead)
     // =========================================================================
     const taaShader = device.createShaderModule({
       code: `
@@ -1032,8 +1047,9 @@
           prevCamFwd: vec4<f32>,
           prevCamRight: vec4<f32>,
           prevCamUp: vec4<f32>,
-          params: vec4<f32>, // x=W, y=H, z=fov, w=alpha
-          cfg: vec4<u32>,    // x=enabled, y=frameIdx, z=0, w=0
+          sizes: vec4<f32>,  // x=W, y=H, z=outW, w=outH
+          params: vec4<f32>, // x=fov, y=alphaBase, z=jSub.x, w=jSub.y
+          cfg: vec4<u32>,    // x=enabled, y=frameIdx, z=isMoving, w=0
         };
         @group(0) @binding(0) var curT: texture_2d<f32>;
         @group(0) @binding(1) var prevTaaT: texture_2d<f32>;
@@ -1053,74 +1069,161 @@
           return clamp(vec3<f32>(tmp + c.y, c.x + c.z, tmp - c.y), vec3<f32>(0.0), vec3<f32>(1.0));
         }
 
+        // Exact Playdead / Salvi Clip-to-AABB along ray toward box center
+        fn clipToAABB(hist: vec3<f32>, bMin: vec3<f32>, bMax: vec3<f32>) -> vec3<f32> {
+          let boxCenter = 0.5 * (bMax + bMin);
+          let boxExt = max(0.5 * (bMax - bMin), vec3<f32>(1e-5));
+          let ray = hist - boxCenter;
+          let vUnit = abs(ray / boxExt);
+          let maxUnit = max(vUnit.x, max(vUnit.y, vUnit.z));
+          if (maxUnit > 1.0) {
+            return boxCenter + ray / maxUnit;
+          }
+          return hist;
+        }
+
+        // 5-tap Catmull-Rom bicubic filter (eliminates cascading bilinear history blur!)
+        fn sampleCatmullRom(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>, texSize: vec2<f32>) -> vec3<f32> {
+          let samplePos = uv * texSize;
+          let texPos1 = floor(samplePos - 0.5) + 0.5;
+          let f = samplePos - texPos1;
+          let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+          let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+          let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+          let w3 = f * f * (-0.5 + 0.5 * f);
+          let w12 = w1 + w2;
+          let offset12 = w2 / max(w12, vec2<f32>(1e-5));
+          let invSize = 1.0 / texSize;
+          let lo = invSize * 0.5;
+          let hi = vec2<f32>(1.0) - lo;
+          let texPos0  = clamp((texPos1 - 1.0) * invSize, lo, hi);
+          let texPos3  = clamp((texPos1 + 2.0) * invSize, lo, hi);
+          let texPos12 = clamp((texPos1 + offset12) * invSize, lo, hi);
+
+          var res = vec3<f32>(0.0);
+          res += textureSampleLevel(tex, samp, vec2<f32>(texPos12.x, texPos0.y),  0.0).rgb * (w12.x * w0.y);
+          res += textureSampleLevel(tex, samp, vec2<f32>(texPos0.x,  texPos12.y), 0.0).rgb * (w0.x  * w12.y);
+          res += textureSampleLevel(tex, samp, vec2<f32>(texPos12.x, texPos12.y), 0.0).rgb * (w12.x * w12.y);
+          res += textureSampleLevel(tex, samp, vec2<f32>(texPos3.x,  texPos12.y), 0.0).rgb * (w3.x  * w12.y);
+          res += textureSampleLevel(tex, samp, vec2<f32>(texPos12.x, texPos3.y),  0.0).rgb * (w12.x * w3.y);
+          let wTot = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+          return clamp(res / max(wTot, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+
         @compute @workgroup_size(8, 8)
         fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-          let W = i32(u.params.x);
-          let H = i32(u.params.y);
-          if (i32(gid.x) >= W || i32(gid.y) >= H) { return; }
-          let p = vec2<i32>(i32(gid.x), i32(gid.y));
-          let cur = textureLoad(curT, p, 0).rgb;
+          let outW = i32(u.sizes.z);
+          let outH = i32(u.sizes.w);
+          if (i32(gid.x) >= outW || i32(gid.y) >= outH) { return; }
+
+          let W = i32(u.sizes.x);
+          let H = i32(u.sizes.y);
+          let op = vec2<i32>(i32(gid.x), i32(gid.y));
+          let outUv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / u.sizes.zw;
+          let rPos = outUv * u.sizes.xy;
+          let jSub = u.params.zw;
+          let centerRp = vec2<i32>(floor(rPos));
+
+          // 3x3 render-space neighborhood: Blackman-Harris reconstruction, YCoCg variance, & closest-depth dilation
+          var m1 = vec3<f32>(0.0);
+          var m2 = vec3<f32>(0.0);
+          var bhSum = vec3<f32>(0.0);
+          var bhW = 0.0;
+          var minDist2 = 1e9;
+          var nearestCol = vec3<f32>(0.0);
+          var bestPos = vec4<f32>(0.0, 0.0, 0.0, 100.0);
+
+          for (var dy: i32 = -1; dy <= 1; dy++) {
+            for (var dx: i32 = -1; dx <= 1; dx++) {
+              let q = clamp(centerRp + vec2<i32>(dx, dy), vec2<i32>(0, 0), vec2<i32>(W - 1, H - 1));
+              let c = textureLoad(curT, q, 0).rgb;
+              let yc = rgbToYCoCg(c);
+              m1 += yc;
+              m2 += yc * yc;
+
+              let samplePos = vec2<f32>(f32(q.x), f32(q.y)) + jSub;
+              let d = samplePos - rPos;
+              let dist2 = dot(d, d);
+              if (dist2 < minDist2) {
+                minDist2 = dist2;
+                nearestCol = c;
+              }
+              let w = exp(-2.29 * dist2);
+              bhSum += c * w;
+              bhW += w;
+
+              let pq = textureLoad(curPosT, q, 0);
+              if (pq.w < bestPos.w) {
+                bestPos = pq;
+              }
+            }
+          }
+
+          let curBH = bhSum / max(bhW, 1e-5);
+          // On direct sub-pixel hit, favor the unblurred point sample for crisp 1080p texture detail!
+          let cur = mix(curBH, nearestCol, smoothstep(0.18, 0.02, minDist2));
 
           if (u.cfg.x == 0u || u.cfg.y == 0u) {
-            textureStore(outTaa, p, vec4<f32>(cur, 1.0));
+            textureStore(outTaa, op, vec4<f32>(curBH, 1.0));
             return;
           }
 
-          // 3x3 YCoCg mean & stdDev (Salvi 2016 / Karis 2014 variance clipping)
-          var m1 = vec3<f32>(0.0);
-          var m2 = vec3<f32>(0.0);
-          for (var dy: i32 = -1; dy <= 1; dy++) {
-            for (var dx: i32 = -1; dx <= 1; dx++) {
-              let q = clamp(p + vec2<i32>(dx, dy), vec2<i32>(0, 0), vec2<i32>(W - 1, H - 1));
-              let yc = rgbToYCoCg(textureLoad(curT, q, 0).rgb);
-              m1 += yc;
-              m2 += yc * yc;
-            }
-          }
           m1 /= 9.0;
           m2 /= 9.0;
           let sigma = sqrt(max(m2 - m1 * m1, vec3<f32>(0.0)));
-          let boxMin = m1 - sigma * 1.25;
-          let boxMax = m1 + sigma * 1.25;
+          let isMoving = u.cfg.z != 0u;
+          let gamma = select(1.45, 1.0, isMoving);
+          let boxMin = m1 - sigma * gamma;
+          let boxMax = m1 + sigma * gamma;
 
-          // Reproject world hitPos into previous frame UV ONLY when camera moved;
-          // when camera is static, sample exact pixel center -> 16x SSAA with ZERO bilinear history blur!
-          let p0 = textureLoad(curPosT, p, 0);
-          var prevUv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / vec2<f32>(u.params.x, u.params.y);
           var valid = true;
-          if (u.cfg.z != 0u && p0.w < 90.0) {
-            let aspect = u.params.x / u.params.y;
-            let fov = u.params.z;
-            let vPrev = p0.xyz - u.prevCamPos.xyz;
+          var histRgb = cur;
+          if (!isMoving) {
+            // Static camera: exact 1:1 pixel tap at 1920x1080 -> ZERO resampling blur!
+            histRgb = textureLoad(prevTaaT, op, 0).rgb;
+          } else if (bestPos.w < 90.0) {
+            let aspect = u.sizes.x / u.sizes.y;
+            let fov = u.params.x;
+            let vPrev = bestPos.xyz - u.prevCamPos.xyz;
             let zPrev = dot(vPrev, u.prevCamFwd.xyz);
             if (zPrev > 0.02) {
               let xPrev = dot(vPrev, u.prevCamRight.xyz) / (zPrev * aspect * fov);
               let yPrev = -dot(vPrev, u.prevCamUp.xyz) / (zPrev * fov);
-              prevUv = vec2<f32>(xPrev, yPrev) * 0.5 + 0.5;
-              valid = prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0;
+              let prevUv = vec2<f32>(xPrev, yPrev) * 0.5 + 0.5;
+              if (prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0) {
+                histRgb = sampleCatmullRom(prevTaaT, linSamp, prevUv, u.sizes.zw);
+              } else {
+                valid = false;
+              }
             } else {
               valid = false;
             }
+          } else {
+            valid = false;
           }
 
           var resolved = cur;
           if (valid) {
-            let histRgb = textureSampleLevel(prevTaaT, linSamp, prevUv, 0.0).rgb;
-            let histClipped = yCoCgToRgb(clamp(rgbToYCoCg(histRgb), boxMin, boxMax));
-            resolved = mix(histClipped, cur, u.params.w);
+            let histClipped = yCoCgToRgb(clipToAABB(rgbToYCoCg(histRgb), boxMin, boxMax));
+            // Sub-pixel coverage weighting: update strongly ONLY when this frame's Halton ray lands near this 1080p pixel!
+            let hitWeight = exp(-3.5 * minDist2);
+            let alpha = clamp(u.params.y * mix(0.15, 1.4, hitWeight), 0.015, 0.42);
+            resolved = mix(histClipped, cur, alpha);
           }
-          textureStore(outTaa, p, vec4<f32>(resolved, 1.0));
+          textureStore(outTaa, op, vec4<f32>(resolved, 1.0));
         }
       `,
     });
 
     // =========================================================================
-    // PASS 6: Fullscreen Present Blit
+    // PASS 6: Fullscreen Present + AMD FidelityFX RCAS (Contrast-Adaptive Sharpening)
+    // 1:1 native 1920x1080 integer load (zero bilinear stretch blur!) + anti-ringing RCAS.
     // =========================================================================
     const blitShader = device.createShaderModule({
       code: `
-        @group(0) @binding(0) var samp: sampler;
-        @group(0) @binding(1) var tex: texture_2d<f32>;
+        struct BlitU { outW: f32, outH: f32, sharpness: f32, enabled: f32 };
+        @group(0) @binding(0) var tex: texture_2d<f32>;
+        @group(0) @binding(1) var<uniform> u: BlitU;
         struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
           var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
@@ -1130,7 +1233,26 @@
           return o;
         }
         @fragment fn fs(inp: VSOut) -> @location(0) vec4<f32> {
-          return vec4<f32>(textureSample(tex, samp, inp.uv).rgb, 1.0);
+          let maxC = vec2<i32>(i32(u.outW) - 1, i32(u.outH) - 1);
+          let ip = clamp(vec2<i32>(inp.pos.xy), vec2<i32>(0, 0), maxC);
+          let e = textureLoad(tex, ip, 0).rgb;
+          if (u.enabled < 0.5 || u.sharpness <= 0.001) {
+            return vec4<f32>(e, 1.0);
+          }
+          let b = textureLoad(tex, clamp(ip + vec2<i32>( 0, -1), vec2<i32>(0, 0), maxC), 0).rgb;
+          let d = textureLoad(tex, clamp(ip + vec2<i32>(-1,  0), vec2<i32>(0, 0), maxC), 0).rgb;
+          let f = textureLoad(tex, clamp(ip + vec2<i32>( 1,  0), vec2<i32>(0, 0), maxC), 0).rgb;
+          let h = textureLoad(tex, clamp(ip + vec2<i32>( 0,  1), vec2<i32>(0, 0), maxC), 0).rgb;
+
+          // Exact AMD FidelityFX RCAS per-channel anti-ringing lobe
+          let mn4 = min(min(b, d), min(f, h));
+          let mx4 = max(max(b, d), max(f, h));
+          let hitMin = min(mn4, e) / max(4.0 * mx4, vec3<f32>(1e-5));
+          let hitMax = (vec3<f32>(1.0) - max(mx4, e)) / min(4.0 * mn4 - vec3<f32>(4.0), vec3<f32>(-1e-5));
+          let lobeRGB = max(-hitMin, hitMax);
+          let lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * u.sharpness;
+          let sharpened = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+          return vec4<f32>(clamp(sharpened, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
         }
       `,
     });
@@ -1323,8 +1445,8 @@
     const makeBlitBg = (srcT) => device.createBindGroup({
       layout: blitPipe.getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: linearSamp },
-        { binding: 1, resource: srcT.createView() },
+        { binding: 0, resource: srcT.createView() },
+        { binding: 1, resource: { buffer: blitUniformBuf } },
       ],
     });
     const blitBg0 = makeBlitBg(taaB);
@@ -1349,6 +1471,13 @@
     bouncesEl.oninput = () => { document.getElementById("bounces-val").textContent = bouncesEl.value; lightDirty = true; };
     exposureEl.oninput = () => { document.getElementById("exposure-val").textContent = Number(exposureEl.value).toFixed(2); };
     splitEl.oninput = () => { document.getElementById("split-val").textContent = `${splitEl.value}%`; };
+    sharpnessEl.oninput = () => { document.getElementById("sharpness-val").textContent = Number(sharpnessEl.value).toFixed(2); };
+
+    function haltonJS(index, base) {
+      let f = 1.0, r = 0.0, i = index;
+      while (i > 0) { f /= base; r += f * (i % base); i = Math.floor(i / base); }
+      return r;
+    }
 
     let dragging = false, lastX = 0, lastY = 0, camMoved = false;
     canvas.addEventListener("pointerdown", (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
@@ -1433,9 +1562,14 @@
         sdx, sdy, sdz, 10.5,
         W, H, now * 0.001, 0.62,
       ], 0);
+      const curFrame = frameCounter++;
+      const hIdx = (curFrame & 15) + 1;
+      const jx = haltonJS(hIdx, 2);
+      const jy = haltonJS(hIdx, 3);
+
       ptI[40] = moved ? 1 : 0;
       ptI[41] = parseInt(bouncesEl.value, 10);
-      ptI[42] = frameCounter++;
+      ptI[42] = curFrame;
       ptI[43] = lightDirty ? 1 : 0;
       ptI[44] = braziersEl.checked ? 1 : 0;
       ptI[45] = volumetricEl.checked ? 1 : 0;
@@ -1451,22 +1585,29 @@
         W, H, 0.0,
       ]));
 
-      const taaU = new ArrayBuffer(16 * 6);
+      const taaEnabled = (denoiseEl.checked && parseInt(aovViewEl.value, 10) === 0) ? 1 : 0;
+      const taaU = new ArrayBuffer(16 * 7);
       const taaF = new Float32Array(taaU), taaI = new Uint32Array(taaU);
       taaF.set([
         ...prevCam.pos, 0,
         ...prevCam.fwd, 0,
         ...prevCam.right, 0,
         ...prevCam.up, 0,
-        W, H, 0.62, moved ? 0.16 : 0.08,
+        W, H, outW, outH,
+        0.62, moved ? 0.22 : 0.12, jx, jy,
       ], 0);
-      taaI[20] = (denoiseEl.checked && parseInt(aovViewEl.value, 10) === 0) ? 1 : 0;
-      taaI[21] = frameCounter;
-      taaI[22] = moved ? 1 : 0;
+      taaI[24] = taaEnabled;
+      taaI[25] = curFrame;
+      taaI[26] = moved ? 1 : 0;
       device.queue.writeBuffer(taaUniformBuf, 0, taaU);
+
+      device.queue.writeBuffer(blitUniformBuf, 0, new Float32Array([
+        outW, outH, parseFloat(sharpnessEl.value), taaEnabled ? 1.0 : 0.0,
+      ]));
 
       const enc = device.createCommandEncoder();
       const wgX = Math.ceil(W / 8), wgY = Math.ceil(H / 8);
+      const outWgX = Math.ceil(outW / 8), outWgY = Math.ceil(outH / 8);
 
       const cpass = enc.beginComputePass();
       // Pass 1: GGX PBR Path Tracing + SVGFReproject
@@ -1492,10 +1633,10 @@
       cpass.setBindGroup(0, ping === 0 ? composeBg0 : composeBg1);
       cpass.dispatchWorkgroups(wgX, wgY);
 
-      // Pass 5: Karis 2014 YCoCg Variance-Clipped TAA Resolve (eliminates stair-stepping!)
+      // Pass 5: Full-Res TAAU (960x540 -> 1920x1080) with Catmull-Rom + Blackman-Harris + Clip-to-AABB
       cpass.setPipeline(taaPipe);
       cpass.setBindGroup(0, ping === 0 ? taaBg0 : taaBg1);
-      cpass.dispatchWorkgroups(wgX, wgY);
+      cpass.dispatchWorkgroups(outWgX, outWgY);
       cpass.end();
 
       const rpass = enc.beginRenderPass({
@@ -1523,7 +1664,7 @@
         const ms = (elapsed / frames).toFixed(1);
         const raysPerPx = parseInt(bouncesEl.value, 10) * 2 + 1 + (volumetricEl.checked ? 3 : 0) + (braziersEl.checked ? 1 : 0);
         const mrays = ((W * H * raysPerPx * fps) / 1e6).toFixed(0);
-        statsEl.textContent = `${W}×${H} • ${fps} FPS (${ms}ms) • ${mrays} Mrays/s • ${scene.triCount.toLocaleString()} tris`;
+        statsEl.textContent = `${W}×${H}→${outW}×${outH} TAAU • ${fps} FPS (${ms}ms) • ${mrays} Mrays/s • ${scene.triCount.toLocaleString()} tris`;
         frames = 0;
         lastFpsTime = now;
       }
