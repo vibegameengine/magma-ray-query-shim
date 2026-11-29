@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Sponza Atrium — Real-Time WebGPU Path Tracing &amp; SVGF Denoiser</title>
+  <title>Crytek Sponza (262k tris) — Real-Time WebGPU Path Tracing &amp; SVGF Denoiser</title>
   <link rel="stylesheet" href="../assets/styles.css">
 </head>
 <body class="demo-page">
@@ -12,35 +12,35 @@
 
     <div class="hud">
       <div class="hud-title">
-        <b>Sponza Atrium · GI + SVGF</b>
+        <b>Crytek Sponza · Real glTF</b>
         <a class="hud-back" href="../index.html">← Showcase</a>
       </div>
-      <div id="status">Building Sponza BVH…</div>
+      <div id="status">Initializing WebGPU…</div>
       <div id="stats" class="hud-stats"></div>
       <div class="hud-hint">Drag to look • WASD / QE to fly • Scroll zoom</div>
     </div>
 
     <div class="panel">
-      <div class="panel-head">Sponza GI &amp; Denoiser</div>
+      <div class="panel-head">Sponza GI &amp; SVGF Denoiser</div>
 
       <div class="ctrl">
         <label for="camPreset">Camera Viewpoint</label>
         <select id="camPreset">
           <option value="0" selected>Grand Atrium Hall</option>
-          <option value="1">Fountain &amp; Banners</option>
-          <option value="2">Upper Gallery Arches</option>
-          <option value="3">Colonnade Low Angle</option>
+          <option value="1">Hanging Banners &amp; Arches</option>
+          <option value="2">Upper Gallery Balcony</option>
+          <option value="3">Lion Head Relief</option>
         </select>
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="sunElev">Sun Elevation</label><span class="val" id="sunElev-val">42°</span></div>
-        <input id="sunElev" type="range" min="15" max="80" step="1" value="42">
+        <div class="ctrl-row"><label for="sunElev">Sun Elevation</label><span class="val" id="sunElev-val">54°</span></div>
+        <input id="sunElev" type="range" min="18" max="82" step="1" value="54">
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="sunAzim">Sun Azimuth</label><span class="val" id="sunAzim-val">32°</span></div>
-        <input id="sunAzim" type="range" min="-80" max="80" step="1" value="32">
+        <div class="ctrl-row"><label for="sunAzim">Sun Azimuth</label><span class="val" id="sunAzim-val">26°</span></div>
+        <input id="sunAzim" type="range" min="-80" max="80" step="1" value="26">
       </div>
 
       <div class="ctrl">
@@ -49,12 +49,12 @@
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="exposure">Exposure</label><span class="val" id="exposure-val">1.15</span></div>
-        <input id="exposure" type="range" min="0.5" max="2.2" step="0.05" value="1.15">
+        <div class="ctrl-row"><label for="exposure">Exposure</label><span class="val" id="exposure-val">1.35</span></div>
+        <input id="exposure" type="range" min="0.5" max="2.5" step="0.05" value="1.35">
       </div>
 
       <div class="ctrl-row">
-        <label class="toggle-label"><input type="checkbox" id="denoise" checked> À-Trous Denoiser</label>
+        <label class="toggle-label"><input type="checkbox" id="denoise" checked> Demodulated À-Trous</label>
       </div>
 
       <div class="ctrl">
@@ -71,7 +71,7 @@
 
   <script src="../assets/magma-rt-shim.global.js"></script>
   <script src="../assets/rt-common.js"></script>
-  <script src="../assets/sponza-builder.js"></script>
+  <script src="../assets/sponza-gltf.js"></script>
   <script>
   (async () => {
     const statusEl = document.getElementById("status");
@@ -89,7 +89,8 @@
 
     let gpu;
     try {
-      gpu = await RTCommon.initWebGPU(canvas, { width: 960, height: 540, tlasBufferBytes: 8 * 1024 * 1024 });
+      // Allocate 32 MiB for 262,267-triangle Crytek Sponza packed 2-level SAH BVH
+      gpu = await RTCommon.initWebGPU(canvas, { width: 960, height: 540, tlasBufferBytes: 32 * 1024 * 1024 });
     } catch (e) {
       statusEl.innerHTML = `<span class="err">${e.message}</span>`;
       return;
@@ -102,42 +103,38 @@
       console.error("GPU Error:", e.error?.message || e);
     });
 
-    const t0 = performance.now();
-    const scene = SponzaBuilder.buildScene(device);
-    const buildMs = Math.round(performance.now() - t0);
+    let scene;
+    try {
+      scene = await SponzaGLTF.load(device, (msg) => {
+        statusEl.textContent = msg;
+      });
+    } catch (e) {
+      statusEl.innerHTML = `<span class="err">${e.message}</span>`;
+      return;
+    }
 
-    // Ping-pong HDR accumulation textures + G-Buffer (normal.xyz, depth) + Denoiser ping-pong
     const makeTex = (fmt) => device.createTexture({
       size: [W, H],
       format: fmt,
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
-    const accumA = makeTex("rgba16float");
-    const accumB = makeTex("rgba16float");
+    // Ping-pong demodulated irradiance (lighting only!) + crisp albedo + G-Buffer (normal.xyz, depth)
+    const irradA = makeTex("rgba16float");
+    const irradB = makeTex("rgba16float");
+    const albedoTex = makeTex("rgba16float"); // rgb = surface albedo (or sky if z > 90), a = isSky
     const gbufTex = makeTex("rgba16float");
     const denoiseA = makeTex("rgba16float");
     const denoiseB = makeTex("rgba16float");
 
-    // Uniform buffer for path tracer (12 vec4s = 192 bytes)
-    const ptUniformBuf = device.createBuffer({
-      size: 16 * 12,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-
-    // Uniform buffers for 3 À-Trous passes (step = 1, 2, 4)
+    const ptUniformBuf = device.createBuffer({ size: 16 * 8, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const atrousUniformBufs = [1, 2, 4].map((step) => {
       const b = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(b, 0, new Uint32Array([W, H, step, 0]));
       return b;
     });
+    const blitUniformBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
-    // Uniform buffer for tone-mapping blit
-    const blitUniformBuf = device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-
-    // --- Pass 1: Progressive Multi-Bounce Path Tracer with procedural PBR materials ---
+    // --- Pass 1: Real Crytek Sponza Multi-Bounce Path Tracer (Demodulated Irradiance Output) ---
     const ptShader = device.createShaderModule({
       code: `
         enable magma_ray_query;
@@ -147,22 +144,24 @@
           camFwd: vec4<f32>,
           camRight: vec4<f32>,
           camUp: vec4<f32>,
-          sunDir: vec4<f32>,   // xyz=dir, w=sunIntensity
-          params: vec4<f32>,   // x=W, y=H, z=time, w=fov
-          cfg: vec4<u32>,      // x=sampleIdx, y=maxBounces, z=frameIdx, w=0
-          off0: vec4<u32>,     // shell, arcade, balustrade, banner
-          off1: vec4<u32>,     // fountain, water, goldOrb, brazierStand
-          off2: vec4<u32>,     // brazierFlame, 0, 0, 0
-          pad0: vec4<f32>,
-          pad1: vec4<f32>,
+          sunDir: vec4<f32>,  // xyz=dir, w=intensity
+          params: vec4<f32>,  // x=W, y=H, z=time, w=fov
+          cfg: vec4<u32>,     // x=sampleIdx, y=maxBounces, z=frameIdx, w=0
+          pad: vec4<u32>,
         };
 
         @group(0) @binding(0) var scene: acceleration_structure;
-        @group(0) @binding(1) var prevAccum: texture_2d<f32>;
-        @group(0) @binding(2) var nextAccum: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(3) var gbufOut: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(4) var<uniform> u: PTUniforms;
-        @group(0) @binding(5) var<storage, read> vNormals: array<vec4<f32>>;
+        @group(0) @binding(1) var prevIrrad: texture_2d<f32>;
+        @group(0) @binding(2) var nextIrrad: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(3) var albedoOut: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(4) var gbufOut: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(5) var<uniform> u: PTUniforms;
+        @group(0) @binding(6) var<storage, read> vAttr: array<vec4<f32>>;     // 2 vec4s per vert: [nx,ny,nz,u], [v,0,0,0]
+        @group(0) @binding(7) var<storage, read> indices: array<u32>;
+        @group(0) @binding(8) var<storage, read> matTriOff: array<u32>;
+        @group(0) @binding(9) var<storage, read> matParams: array<vec4<f32>>;
+        @group(0) @binding(10) var albedoArr: texture_2d_array<f32>;
+        @group(0) @binding(11) var texSamp: sampler;
 
         fn pcg(v: u32) -> u32 {
           var state = v * 747796405u + 2891336453u;
@@ -174,44 +173,14 @@
           return f32(*seed) * (1.0 / 4294967296.0);
         }
 
-        fn hash31(p: vec3<f32>) -> f32 {
-          var q = fract(p * 0.1031);
-          q += dot(q, q.yzx + 33.33);
-          return fract((q.x + q.y) * q.z);
-        }
-        fn noise3(p: vec3<f32>) -> f32 {
-          let i = floor(p);
-          let f = fract(p);
-          let u = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(mix(hash31(i + vec3<f32>(0,0,0)), hash31(i + vec3<f32>(1,0,0)), u.x),
-                mix(hash31(i + vec3<f32>(0,1,0)), hash31(i + vec3<f32>(1,1,0)), u.x), u.y),
-            mix(mix(hash31(i + vec3<f32>(0,0,1)), hash31(i + vec3<f32>(1,0,1)), u.x),
-                mix(hash31(i + vec3<f32>(0,1,1)), hash31(i + vec3<f32>(1,1,1)), u.x), u.y),
-            u.z
-          );
-        }
-
-        fn meshOffset(mid: u32) -> u32 {
-          if (mid == 0u) { return u.off0.x; }
-          if (mid == 1u) { return u.off0.y; }
-          if (mid == 2u) { return u.off0.z; }
-          if (mid == 3u) { return u.off0.w; }
-          if (mid == 4u) { return u.off1.x; }
-          if (mid == 5u) { return u.off1.y; }
-          if (mid == 6u) { return u.off1.z; }
-          if (mid == 7u) { return u.off1.w; }
-          return u.off2.x;
-        }
-
         fn skyRadiance(dir: vec3<f32>, sunDir: vec3<f32>) -> vec3<f32> {
           let t = clamp(dir.y, 0.0, 1.0);
           let horizon = vec3<f32>(0.68, 0.78, 0.94);
-          let zenith  = vec3<f32>(0.14, 0.34, 0.72);
-          var sky = mix(horizon, zenith, pow(t, 0.55)) * 1.45;
+          let zenith  = vec3<f32>(0.15, 0.36, 0.75);
+          var sky = mix(horizon, zenith, pow(t, 0.55)) * 1.5;
           let sunCos = max(dot(dir, sunDir), 0.0);
-          sky += vec3<f32>(1.0, 0.86, 0.62) * pow(sunCos, 16.0) * 0.6;
-          sky += vec3<f32>(1.0, 0.95, 0.84) * smoothstep(0.997, 0.9995, sunCos) * 18.0;
+          sky += vec3<f32>(1.0, 0.88, 0.65) * pow(sunCos, 16.0) * 0.5;
+          sky += vec3<f32>(1.0, 0.96, 0.86) * smoothstep(0.996, 0.9995, sunCos) * 16.0;
           return sky;
         }
 
@@ -225,99 +194,6 @@
           return normalize(t * (cos(phi) * sinT) + b * (sin(phi) * sinT) + n * cosT);
         }
 
-        struct Mat {
-          albedo: vec3<f32>,
-          roughness: f32,
-          metallic: f32,
-          emission: vec3<f32>,
-        };
-
-        fn evalMaterial(matId: u32, pos: vec3<f32>, n: vec3<f32>) -> Mat {
-          var m: Mat;
-          m.emission = vec3<f32>(0.0);
-          m.metallic = 0.0;
-          m.roughness = 0.82;
-
-          let n1 = noise3(pos * 1.8);
-          let n2 = noise3(pos * 6.5);
-          let grain = n1 * 0.65 + n2 * 0.35;
-
-          if (matId == 0u) {
-            if (pos.y < 0.05) {
-              // Polished courtyard marble flagstones
-              let tx = floor(pos.x * 0.72);
-              let tz = floor(pos.z * 0.72);
-              let chk = (i32(tx + tz) & 1) == 0;
-              let vein = sin(pos.x * 2.4 + pos.z * 1.7 + n1 * 5.0) * 0.5 + 0.5;
-              let cLight = mix(vec3<f32>(0.78, 0.74, 0.68), vec3<f32>(0.64, 0.60, 0.54), vein * 0.35);
-              let cDark  = mix(vec3<f32>(0.34, 0.32, 0.30), vec3<f32>(0.46, 0.43, 0.40), vein * 0.4);
-              let border = min(fract(pos.x * 0.72), fract(pos.z * 0.72));
-              let grout = smoothstep(0.0, 0.03, border);
-              m.albedo = select(cDark, cLight, chk) * (0.72 + 0.28 * grout);
-              m.roughness = 0.24;
-              m.metallic = 0.08;
-            } else {
-              // Outer sandstone/travertine walls & ceilings
-              let brickY = fract(pos.y * 1.6);
-              let row = floor(pos.y * 1.6);
-              let brickX = fract((pos.x + pos.z) * 0.8 + (row - floor(row * 0.5) * 2.0) * 0.5);
-              let mortar = smoothstep(0.0, 0.05, brickY) * smoothstep(0.0, 0.04, brickX);
-              let base = mix(vec3<f32>(0.66, 0.59, 0.50), vec3<f32>(0.78, 0.72, 0.62), grain);
-              m.albedo = base * (0.78 + 0.22 * mortar);
-              m.roughness = 0.86;
-            }
-          } else if (matId == 1u) {
-            // Travertine limestone arches, columns, balustrades
-            let band = sin(pos.y * 5.2 + n1 * 2.2) * 0.5 + 0.5;
-            m.albedo = mix(vec3<f32>(0.72, 0.66, 0.56), vec3<f32>(0.86, 0.81, 0.72), grain * 0.7 + band * 0.3);
-            m.roughness = 0.76;
-          } else if (matId == 2u) {
-            // Crimson velvet banner
-            let weave = 0.88 + 0.12 * sin(pos.y * 28.0);
-            let trim = select(vec3<f32>(0.78, 0.10, 0.12), vec3<f32>(0.90, 0.72, 0.25), abs(fract(pos.y * 0.4) - 0.5) > 0.44);
-            m.albedo = trim * weave;
-            m.roughness = 0.90;
-          } else if (matId == 3u) {
-            // Royal blue banner
-            let weave = 0.88 + 0.12 * sin(pos.y * 28.0);
-            let trim = select(vec3<f32>(0.12, 0.28, 0.78), vec3<f32>(0.90, 0.72, 0.25), abs(fract(pos.y * 0.4) - 0.5) > 0.44);
-            m.albedo = trim * weave;
-            m.roughness = 0.90;
-          } else if (matId == 4u) {
-            // Emerald banner
-            let weave = 0.88 + 0.12 * sin(pos.y * 28.0);
-            let trim = select(vec3<f32>(0.12, 0.56, 0.28), vec3<f32>(0.90, 0.72, 0.25), abs(fract(pos.y * 0.4) - 0.5) > 0.44);
-            m.albedo = trim * weave;
-            m.roughness = 0.90;
-          } else if (matId == 5u) {
-            // Gold ochre banner
-            let weave = 0.88 + 0.12 * sin(pos.y * 28.0);
-            m.albedo = vec3<f32>(0.86, 0.64, 0.16) * weave;
-            m.roughness = 0.85;
-          } else if (matId == 6u) {
-            // Mirror fountain water
-            m.albedo = vec3<f32>(0.22, 0.52, 0.62);
-            m.roughness = 0.03;
-            m.metallic = 0.82;
-          } else if (matId == 7u) {
-            // Polished gold finial orb
-            m.albedo = vec3<f32>(0.98, 0.78, 0.28);
-            m.roughness = 0.10;
-            m.metallic = 0.95;
-          } else if (matId == 8u) {
-            // Aged dark bronze brazier
-            m.albedo = vec3<f32>(0.32, 0.25, 0.18) * (0.85 + 0.3 * grain);
-            m.roughness = 0.38;
-            m.metallic = 0.75;
-          } else {
-            // Warm glowing fire embers inside braziers
-            m.albedo = vec3<f32>(1.0, 0.55, 0.15);
-            m.emission = vec3<f32>(14.0, 5.2, 1.1);
-            m.roughness = 1.0;
-          }
-          return m;
-        }
-
         @compute @workgroup_size(8, 8)
         fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           let W = u32(u.params.x);
@@ -327,7 +203,6 @@
           let sampleIdx = u.cfg.x;
           var seed = pcg(gid.x + gid.y * 1973u + u.cfg.z * 9277u + 17u);
 
-          // Sub-pixel jitter for anti-aliasing during temporal accumulation
           let jx = select(0.5, randF(&seed), sampleIdx > 0u);
           let jy = select(0.5, randF(&seed), sampleIdx > 0u);
           let uv = (vec2<f32>(f32(gid.x) + jx, f32(gid.y) + jy) / vec2<f32>(u.params.x, u.params.y)) * 2.0 - 1.0;
@@ -335,121 +210,114 @@
 
           var rayOrigin = u.camPos.xyz;
           var rayDir = normalize(u.camFwd.xyz + u.camRight.xyz * (uv.x * aspect * u.params.w) - u.camUp.xyz * (uv.y * u.params.w));
-
           let sunDir = normalize(u.sunDir.xyz);
-          let sunCol = vec3<f32>(1.0, 0.92, 0.76) * u.sunDir.w;
+          let sunCol = vec3<f32>(1.0, 0.93, 0.80) * u.sunDir.w;
           let maxBounces = u.cfg.y;
 
-          var radiance = vec3<f32>(0.0);
+          var irradiance = vec3<f32>(0.0);
           var throughput = vec3<f32>(1.0);
+          var primaryAlbedo = vec3<f32>(1.0);
           var primaryN = vec3<f32>(0.0, 1.0, 0.0);
           var primaryDepth = 100.0;
+          var isSky = 0.0;
 
           for (var bounce: u32 = 0u; bounce < 4u; bounce++) {
             if (bounce >= maxBounces) { break; }
 
             var rq: ray_query;
-            rayQueryInitialize(&rq, scene, RayDesc(1u, 0xFFu, 0.003, 120.0, rayOrigin, rayDir));
+            rayQueryInitialize(&rq, scene, RayDesc(1u, 0xFFu, 0.004, 150.0, rayOrigin, rayDir));
             while (rayQueryProceed(&rq)) {}
             let hit = rayQueryGetCommittedIntersection(&rq);
 
             if (hit.kind == 0u) {
-              radiance += throughput * skyRadiance(rayDir, sunDir);
+              let sky = skyRadiance(rayDir, sunDir);
+              if (bounce == 0u) {
+                primaryAlbedo = sky;
+                irradiance = vec3<f32>(1.0);
+                isSky = 1.0;
+              } else {
+                irradiance += throughput * sky;
+              }
               break;
             }
 
             let hitPos = rayOrigin + rayDir * hit.t;
-            let cid = hit.instance_custom_data;
-            let meshId = cid & 15u;
-            let matId = cid >> 4u;
+            let matId = hit.instance_custom_data;
+            let gTri = matTriOff[matId] + hit.primitive_index;
+            let i0 = indices[gTri * 3u + 0u];
+            let i1 = indices[gTri * 3u + 1u];
+            let i2 = indices[gTri * 3u + 2u];
 
-            let triBase = (meshOffset(meshId) + hit.primitive_index) * 3u;
-            let b = hit.barycentrics;
-            let w0 = 1.0 - b.x - b.y;
-            let localN = normalize(vNormals[triBase].xyz * w0 + vNormals[triBase + 1u].xyz * b.x + vNormals[triBase + 2u].xyz * b.y);
-            let o2w = hit.object_to_world;
-            var worldN = normalize(o2w[0] * localN.x + o2w[1] * localN.y + o2w[2] * localN.z);
+            let a0 = vAttr[i0 * 2u]; let b0 = vAttr[i0 * 2u + 1u];
+            let a1 = vAttr[i1 * 2u]; let b1 = vAttr[i1 * 2u + 1u];
+            let a2 = vAttr[i2 * 2u]; let b2 = vAttr[i2 * 2u + 1u];
+
+            let bary = hit.barycentrics;
+            let w0 = 1.0 - bary.x - bary.y;
+            var worldN = normalize(a0.xyz * w0 + a1.xyz * bary.x + a2.xyz * bary.y);
             if (dot(worldN, rayDir) > 0.0) { worldN = -worldN; }
 
-            // Subtle water ripple normal perturbation
-            if (matId == 6u) {
-              let rip = sin(hitPos.x * 16.0 + u.params.z * 2.0) * cos(hitPos.z * 16.0 - u.params.z * 1.5);
-              worldN = normalize(worldN + vec3<f32>(rip * 0.018, 0.0, -rip * 0.018));
-            }
+            let texUv = vec2<f32>(
+              a0.w * w0 + a1.w * bary.x + a2.w * bary.y,
+              b0.x * w0 + b1.x * bary.x + b2.x * bary.y
+            );
+            let texCol = textureSampleLevel(albedoArr, texSamp, texUv, i32(matId), 0.0).rgb;
+            let mp = matParams[matId];
+            let albedo = max(texCol * mp.rgb, vec3<f32>(0.03));
 
             if (bounce == 0u) {
+              primaryAlbedo = albedo;
               primaryN = worldN;
               primaryDepth = hit.t;
+              // Keep throughput = 1.0 on primary bounce so irradiance is demodulated by primaryAlbedo!
             }
 
-            let mat = evalMaterial(matId, hitPos, worldN);
-            radiance += throughput * mat.emission;
-            if (max(mat.emission.x, max(mat.emission.y, mat.emission.z)) > 1.0) { break; }
-
-            // Next-Event Estimation (Direct Sun with soft disk jitter)
+            // Next-Event Estimation: direct sunlight with soft disk jitter
             let upS = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sunDir.y) > 0.9);
             let tS = normalize(cross(upS, sunDir));
             let bS = cross(sunDir, tS);
             let ang = randF(&seed) * 6.2831853;
-            let rad = sqrt(randF(&seed)) * 0.032; // soft sun penumbra
+            let rad = sqrt(randF(&seed)) * 0.024;
             let jitterSun = normalize(sunDir + (tS * cos(ang) + bS * sin(ang)) * rad);
             let ndl = max(dot(worldN, jitterSun), 0.0);
             if (ndl > 0.0) {
               var sq: ray_query;
-              rayQueryInitialize(&sq, scene, RayDesc(5u, 0xFFu, 0.008, 80.0, hitPos + worldN * 0.008, jitterSun));
+              rayQueryInitialize(&sq, scene, RayDesc(5u, 0xFFu, 0.01, 100.0, hitPos + worldN * 0.01, jitterSun));
               while (rayQueryProceed(&sq)) {}
               if (rayQueryGetCommittedIntersection(&sq).kind == 0u) {
-                let diffuseSun = mat.albedo * (1.0 - mat.metallic * 0.85) * (ndl / 3.14159265);
-                let Hvec = normalize(jitterSun - rayDir);
-                let specPow = mix(128.0, 8.0, mat.roughness);
-                let spec = pow(max(dot(worldN, Hvec), 0.0), specPow) * (0.12 + mat.metallic * 0.88);
-                radiance += throughput * (diffuseSun + vec3<f32>(spec * 0.35)) * sunCol;
+                let bounceAlbedo = select(albedo, vec3<f32>(1.0), bounce == 0u);
+                irradiance += throughput * bounceAlbedo * (ndl / 3.14159265) * sunCol;
               }
             }
 
-            // Pick specular vs diffuse bounce via Fresnel + metallic
-            let cosV = clamp(dot(-rayDir, worldN), 0.0, 1.0);
-            let f0 = mix(0.04, 0.92, mat.metallic);
-            let fresnel = f0 + (1.0 - f0) * pow(1.0 - cosV, 5.0);
-            let specProb = clamp(mix(fresnel, 0.92, mat.metallic) * (1.0 - mat.roughness * 0.7), 0.04, 0.95);
+            // Indirect GI bounce
+            if (bounce > 0u) {
+              throughput *= albedo;
+            }
+            if (max(throughput.x, max(throughput.y, throughput.z)) < 0.02) { break; }
 
-            let rChoice = randF(&seed);
             let r1 = randF(&seed);
             let r2 = randF(&seed);
-
-            if (rChoice < specProb) {
-              let refl = reflect(rayDir, worldN);
-              let diff = cosineHemisphere(worldN, r1, r2);
-              rayDir = normalize(mix(refl, diff, mat.roughness * mat.roughness));
-              if (dot(rayDir, worldN) <= 0.001) { rayDir = refl; }
-              throughput *= mix(vec3<f32>(1.0), mat.albedo, mat.metallic);
-            } else {
-              rayDir = cosineHemisphere(worldN, r1, r2);
-              throughput *= mat.albedo;
-            }
-            rayOrigin = hitPos + worldN * 0.006;
-
-            // Clamp fireflies slightly for cleaner real-time convergence
-            if (max(throughput.x, max(throughput.y, throughput.z)) < 0.02) { break; }
+            rayDir = cosineHemisphere(worldN, r1, r2);
+            rayOrigin = hitPos + worldN * 0.01;
           }
 
-          radiance = min(radiance, vec3<f32>(14.0));
+          irradiance = min(irradiance, vec3<f32>(10.0));
 
-          // Temporal accumulation
-          var accum = radiance;
+          var accum = irradiance;
           if (sampleIdx > 0u) {
-            let prev = textureLoad(prevAccum, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
-            let weight = 1.0 / f32(sampleIdx + 1u);
-            accum = mix(prev, radiance, weight);
+            let prev = textureLoad(prevIrrad, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+            accum = mix(prev, irradiance, 1.0 / f32(sampleIdx + 1u));
           }
 
-          textureStore(nextAccum, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(accum, 1.0));
+          textureStore(nextIrrad, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(accum, 1.0));
+          textureStore(albedoOut, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(primaryAlbedo, isSky));
           textureStore(gbufOut, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(primaryN, primaryDepth));
         }
       `,
     });
 
-    // --- Pass 2: Edge-Stopping À-Trous Wavelet Denoiser (SVGF-style) ---
+    // --- Pass 2: Edge-Stopping À-Trous Wavelet Denoiser on Demodulated Irradiance ---
     const atrousShader = device.createShaderModule({
       code: `
         struct AtrousU { W: u32, H: u32, step: u32, pad: u32 };
@@ -487,11 +355,11 @@
               let cq = textureLoad(inCol, q, 0).rgb;
               let gq = textureLoad(gbuf, q, 0);
 
-              let wN = pow(max(0.0, dot(n0, gq.xyz)), 32.0);
-              let dz = abs(z0 - gq.w) / (max(z0, 0.25) * 0.14 + 0.02);
+              let wN = pow(max(0.0, dot(n0, gq.xyz)), 64.0);
+              let dz = abs(z0 - gq.w) / (max(z0, 0.2) * 0.08 + 0.02);
               let wZ = exp(-dz * dz);
-              let dl = abs(l0 - luma(cq)) / (l0 * 0.45 + 0.25);
-              let wL = exp(-dl * dl * 0.65);
+              let dl = abs(l0 - luma(cq)) / (l0 * 0.35 + 0.20);
+              let wL = exp(-dl * dl * 0.8);
 
               let kW = kernel[abs(dx)] * kernel[abs(dy)];
               let w = kW * wN * wZ * wL;
@@ -504,14 +372,15 @@
       `,
     });
 
-    // --- Pass 3: ACES Filmic Tone Mapping + Split-Screen Denoiser Blit ---
+    // --- Pass 3: Remodulate Crisp Albedo * Denoised Irradiance + ACES Tone Mapping ---
     const blitShader = device.createShaderModule({
       code: `
-        struct BlitU { exposure: f32, splitX: f32, useDenoise: f32, pad: f32 };
+        struct BlitU { exposure: f32, splitX: f32, denoiseBlend: f32, pad: f32 };
         @group(0) @binding(0) var samp: sampler;
-        @group(0) @binding(1) var rawTex: texture_2d<f32>;
-        @group(0) @binding(2) var denTex: texture_2d<f32>;
-        @group(0) @binding(3) var<uniform> u: BlitU;
+        @group(0) @binding(1) var rawIrrad: texture_2d<f32>;
+        @group(0) @binding(2) var denIrrad: texture_2d<f32>;
+        @group(0) @binding(3) var albedoT: texture_2d<f32>;
+        @group(0) @binding(4) var<uniform> u: BlitU;
 
         struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
@@ -522,13 +391,16 @@
           return o;
         }
         @fragment fn fs(inp: VSOut) -> @location(0) vec4<f32> {
-          let showDen = (u.useDenoise > 0.5) && (inp.uv.x <= u.splitX);
-          var hdr = select(textureSample(rawTex, samp, inp.uv).rgb, textureSample(denTex, samp, inp.uv).rgb, showDen);
+          let alb = textureSample(albedoT, samp, inp.uv);
+          let rawI = textureSample(rawIrrad, samp, inp.uv).rgb;
+          let denI = textureSample(denIrrad, samp, inp.uv).rgb;
+          let showDen = (u.denoiseBlend > 0.01) && (inp.uv.x <= u.splitX);
+          let light = select(rawI, mix(rawI, denI, u.denoiseBlend), showDen);
+          var hdr = select(alb.rgb * light, alb.rgb, alb.a > 0.5);
           hdr *= u.exposure;
           let mapped = (hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14);
           var col = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-          // Subtle split line when comparing
-          if (u.useDenoise > 0.5 && u.splitX > 0.01 && u.splitX < 0.99 && abs(inp.uv.x - u.splitX) < 0.002) {
+          if (u.denoiseBlend > 0.01 && u.splitX > 0.01 && u.splitX < 0.99 && abs(inp.uv.x - u.splitX) < 0.002) {
             col = vec3<f32>(0.45, 0.75, 1.0);
           }
           return vec4<f32>(col, 1.0);
@@ -536,43 +408,47 @@
       `,
     });
 
-    // Pipelines & BindGroups
+    const texSamp = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "repeat", addressModeV: "repeat" });
+
     const ptBgl = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {} },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { viewDimension: "2d-array" } },
+        { binding: 11, visibility: GPUShaderStage.COMPUTE, sampler: {} },
       ],
     });
     const ptPipe = device.createComputePipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [ptBgl] }),
       compute: { module: ptShader, entryPoint: "main" },
     });
-    const ptBg0 = device.createBindGroup({
+    const makePtBg = (prevT, nextT) => device.createBindGroup({
       layout: ptBgl,
       entries: [
         { binding: 0, resource: scene.tlas },
-        { binding: 1, resource: accumA.createView() },
-        { binding: 2, resource: accumB.createView() },
-        { binding: 3, resource: gbufTex.createView() },
-        { binding: 4, resource: { buffer: ptUniformBuf } },
-        { binding: 5, resource: { buffer: scene.vNormBuf } },
+        { binding: 1, resource: prevT.createView() },
+        { binding: 2, resource: nextT.createView() },
+        { binding: 3, resource: albedoTex.createView() },
+        { binding: 4, resource: gbufTex.createView() },
+        { binding: 5, resource: { buffer: ptUniformBuf } },
+        { binding: 6, resource: { buffer: scene.vAttrBuf } },
+        { binding: 7, resource: { buffer: scene.idxAttrBuf } },
+        { binding: 8, resource: { buffer: scene.triOffBuf } },
+        { binding: 9, resource: { buffer: scene.matBuf } },
+        { binding: 10, resource: scene.texArray.createView({ dimension: "2d-array" }) },
+        { binding: 11, resource: texSamp },
       ],
     });
-    const ptBg1 = device.createBindGroup({
-      layout: ptBgl,
-      entries: [
-        { binding: 0, resource: scene.tlas },
-        { binding: 1, resource: accumB.createView() },
-        { binding: 2, resource: accumA.createView() },
-        { binding: 3, resource: gbufTex.createView() },
-        { binding: 4, resource: { buffer: ptUniformBuf } },
-        { binding: 5, resource: { buffer: scene.vNormBuf } },
-      ],
-    });
+    const ptBg0 = makePtBg(irradA, irradB);
+    const ptBg1 = makePtBg(irradB, irradA);
 
     const atrousBgl = device.createBindGroupLayout({
       entries: [
@@ -595,15 +471,13 @@
         { binding: 3, resource: { buffer: uBuf } },
       ],
     });
-    // For parity 0 (accumB is latest): accumB -> denoiseA (step1) -> denoiseB (step2) -> denoiseA (step4)
     const atrousSet0 = [
-      makeAtrousBg(accumB, denoiseA, atrousUniformBufs[0]),
+      makeAtrousBg(irradB, denoiseA, atrousUniformBufs[0]),
       makeAtrousBg(denoiseA, denoiseB, atrousUniformBufs[1]),
       makeAtrousBg(denoiseB, denoiseA, atrousUniformBufs[2]),
     ];
-    // For parity 1 (accumA is latest): accumA -> denoiseA (step1) -> denoiseB (step2) -> denoiseA (step4)
     const atrousSet1 = [
-      makeAtrousBg(accumA, denoiseA, atrousUniformBufs[0]),
+      makeAtrousBg(irradA, denoiseA, atrousUniformBufs[0]),
       makeAtrousBg(denoiseA, denoiseB, atrousUniformBufs[1]),
       makeAtrousBg(denoiseB, denoiseA, atrousUniformBufs[2]),
     ];
@@ -614,32 +488,26 @@
       fragment: { module: blitShader, entryPoint: "fs", targets: [{ format }] },
       primitive: { topology: "triangle-list" },
     });
-    const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
-    const blitBg0 = device.createBindGroup({
+    const linearSamp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+    const makeBlitBg = (rawT) => device.createBindGroup({
       layout: blitPipe.getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: sampler },
-        { binding: 1, resource: accumB.createView() },
+        { binding: 0, resource: linearSamp },
+        { binding: 1, resource: rawT.createView() },
         { binding: 2, resource: denoiseA.createView() },
-        { binding: 3, resource: { buffer: blitUniformBuf } },
+        { binding: 3, resource: albedoTex.createView() },
+        { binding: 4, resource: { buffer: blitUniformBuf } },
       ],
     });
-    const blitBg1 = device.createBindGroup({
-      layout: blitPipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: sampler },
-        { binding: 1, resource: accumA.createView() },
-        { binding: 2, resource: denoiseA.createView() },
-        { binding: 3, resource: { buffer: blitUniformBuf } },
-      ],
-    });
+    const blitBg0 = makeBlitBg(irradB);
+    const blitBg1 = makeBlitBg(irradA);
 
-    // Free-fly + preset camera
+    // Camera presets inside real Khronos Crytek Sponza (scale 0.008, X in [-11, 10], Y in [0, 10], Z in [-5, 5])
     const presets = [
-      { pos: [-8.6, 2.25, 0.35], yaw: 1.54, pitch: 0.08 },   // Grand Atrium Hall
-      { pos: [-4.4, 2.55, 3.15], yaw: 2.38, pitch: -0.14 },  // Fountain & Banners
-      { pos: [-8.2, 6.25, -5.6], yaw: 1.12, pitch: -0.22 },  // Upper Gallery Arches
-      { pos: [ 7.6, 1.35, -3.1], yaw: -1.25, pitch: 0.24 },  // Colonnade Low Angle
+      { pos: [-9.2, 1.85, -0.35], yaw: 1.57, pitch: 0.06 },   // Grand Atrium Hall
+      { pos: [-5.5, 2.30,  2.10], yaw: 2.05, pitch: 0.14 },   // Hanging Banners & Arches
+      { pos: [-8.0, 5.20, -3.50], yaw: 1.15, pitch: -0.22 },  // Upper Gallery Balcony
+      { pos: [ 7.2, 1.90, -0.20], yaw: 1.57, pitch: 0.04 },   // Lion Head Relief (East wall)
     ];
     let camPos = [...presets[0].pos], yaw = presets[0].yaw, pitch = presets[0].pitch;
     let sampleIdx = 0, frameCounter = 0, ping = 0;
@@ -656,7 +524,6 @@
     exposureEl.oninput = () => { document.getElementById("exposure-val").textContent = Number(exposureEl.value).toFixed(2); };
     splitEl.oninput = () => { document.getElementById("split-val").textContent = `${splitEl.value}%`; };
 
-    // Mouse look + WASD/QE fly
     let dragging = false, lastX = 0, lastY = 0;
     canvas.addEventListener("pointerdown", (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
     window.addEventListener("pointerup", () => { dragging = false; });
@@ -679,10 +546,10 @@
     window.addEventListener("keyup", (e) => keys.delete(e.code));
 
     statusEl.innerHTML = mode === "hardware"
-      ? `<span class="ok">HARDWARE</span> — DXR 1.1 Path Tracer (${buildMs}ms BVH)`
-      : `<span class="sw">SOFTWARE-BVH</span> — SAH BVH Path Tracer (${buildMs}ms BVH)`;
+      ? `<span class="ok">HARDWARE</span> — DXR 1.1 Sponza (${scene.bvhMs}ms BVH)`
+      : `<span class="sw">SOFTWARE-BVH</span> — SAH BVH Sponza (${scene.bvhMs}ms BVH)`;
 
-    const uData = new ArrayBuffer(16 * 12);
+    const uData = new ArrayBuffer(16 * 8);
     const uF32 = new Float32Array(uData);
     const uU32 = new Uint32Array(uData);
 
@@ -702,8 +569,7 @@
       const uy = rz * fx - rx * fz;
       const uz = rx * fy - ry * fx;
 
-      // WASD / QE movement
-      const spd = 4.2 * dt;
+      const spd = 4.0 * dt;
       let moved = false;
       if (keys.has("KeyW")) { camPos[0] += fx * spd; camPos[1] += fy * spd; camPos[2] += fz * spd; moved = true; }
       if (keys.has("KeyS")) { camPos[0] -= fx * spd; camPos[1] -= fy * spd; camPos[2] -= fz * spd; moved = true; }
@@ -724,34 +590,33 @@
         fx, fy, fz, 0,
         rx, ry, rz, 0,
         ux, uy, uz, 0,
-        sdx, sdy, sdz, 4.6,
+        sdx, sdy, sdz, 5.2,
         W, H, now * 0.001, 0.62,
       ], 0);
       uU32[24] = sampleIdx;
       uU32[25] = parseInt(bouncesEl.value, 10);
       uU32[26] = frameCounter++;
       uU32[27] = 0;
-      for (let i = 0; i < 9; i++) uU32[28 + i] = scene.meshOffsets[i];
       device.queue.writeBuffer(ptUniformBuf, 0, uData);
 
+      // Fade spatial denoising smoothly as temporal accumulation converges -> razor-sharp textures!
+      const denoiseBlend = denoiseEl.checked ? Math.max(0.0, 1.0 - sampleIdx / 48.0) : 0.0;
       device.queue.writeBuffer(blitUniformBuf, 0, new Float32Array([
         parseFloat(exposureEl.value),
         parseFloat(splitEl.value) / 100.0,
-        denoiseEl.checked ? 1.0 : 0.0,
+        denoiseBlend,
         0.0,
       ]));
 
       const enc = device.createCommandEncoder();
       const wgX = Math.ceil(W / 8), wgY = Math.ceil(H / 8);
 
-      // 1. Path tracing pass
       const cpass = enc.beginComputePass();
       cpass.setPipeline(ptPipe);
       cpass.setBindGroup(0, ping === 0 ? ptBg0 : ptBg1);
       cpass.dispatchWorkgroups(wgX, wgY);
 
-      // 2. Edge-Stopping À-Trous Denoiser (3 iterations when enabled & still converging)
-      if (denoiseEl.checked) {
+      if (denoiseBlend > 0.01) {
         const set = ping === 0 ? atrousSet0 : atrousSet1;
         cpass.setPipeline(atrousPipe);
         for (let k = 0; k < 3; k++) {
@@ -761,7 +626,6 @@
       }
       cpass.end();
 
-      // 3. Tone mapping + split-screen blit
       const rpass = enc.beginRenderPass({
         colorAttachments: [{
           view: ctx.getCurrentTexture().createView(),
@@ -783,7 +647,7 @@
       frames++;
       if (now - lastFpsTime >= 500) {
         const fps = Math.round((frames * 1000) / (now - lastFpsTime));
-        statsEl.textContent = `${W}×${H} • ${fps} FPS • ${sampleIdx} spp • ${scene.instanceCount} inst (${scene.instTris} tris)`;
+        statsEl.textContent = `${W}×${H} • ${fps} FPS • ${sampleIdx} spp • ${scene.triCount.toLocaleString()} tris`;
         frames = 0;
         lastFpsTime = now;
       }
