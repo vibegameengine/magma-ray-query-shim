@@ -1083,11 +1083,12 @@
           let boxMin = m1 - sigma * 1.25;
           let boxMax = m1 + sigma * 1.25;
 
-          // Reproject world hitPos into previous frame UV
+          // Reproject world hitPos into previous frame UV ONLY when camera moved;
+          // when camera is static, sample exact pixel center -> 16x SSAA with ZERO bilinear history blur!
           let p0 = textureLoad(curPosT, p, 0);
           var prevUv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / vec2<f32>(u.params.x, u.params.y);
           var valid = true;
-          if (p0.w < 90.0) {
+          if (u.cfg.z != 0u && p0.w < 90.0) {
             let aspect = u.params.x / u.params.y;
             let fov = u.params.z;
             let vPrev = p0.xyz - u.prevCamPos.xyz;
@@ -1461,6 +1462,7 @@
       ], 0);
       taaI[20] = (denoiseEl.checked && parseInt(aovViewEl.value, 10) === 0) ? 1 : 0;
       taaI[21] = frameCounter;
+      taaI[22] = moved ? 1 : 0;
       device.queue.writeBuffer(taaUniformBuf, 0, taaU);
 
       const enc = device.createCommandEncoder();
