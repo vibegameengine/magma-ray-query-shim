@@ -1,0 +1,47 @@
+{
+  "name": "magma-ray-query-shim",
+  "version": "0.1.0",
+  "description": "WebGPU inline ray-query SDK shim: software 2-level SAH BVH compute fallback on standard browsers, zero-overhead native DXR 1.1 pass-through on Magma / Bedrock / MegaBrowser.",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "browser": "./dist/magma-rt-shim.global.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    },
+    "./global": "./dist/magma-rt-shim.global.js"
+  },
+  "files": [
+    "dist/",
+    "src/",
+    "types/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/shim.test.mjs",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "keywords": [
+    "webgpu",
+    "raytracing",
+    "ray-tracing",
+    "ray-query",
+    "dxr",
+    "bvh",
+    "wgsl",
+    "magma",
+    "megabrowser",
+    "bedrock",
+    "gamedev"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}
