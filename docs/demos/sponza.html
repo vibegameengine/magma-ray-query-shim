@@ -625,9 +625,7 @@
 
     const resetAccum = () => {
       sampleIdx = 0;
-      oidnHasOutput = false;
       oidnLastSpp = -1;
-      if (oidnAbort) { oidnAbort(); oidnAbort = null; oidnRunning = false; }
     };
     camPresetEl.onchange = () => {
       const p = presets[parseInt(camPresetEl.value, 10)];
@@ -767,15 +765,11 @@
       ping ^= 1;
       sampleIdx = Math.min(sampleIdx + 1, 256);
 
-      // Schedule OIDN Neural U-Net inference on GPU at key sample milestones (2, 8, 24, 64, 128 spp)
-      if (isOidnMode && !dragging && !moved && oidnCache.has(dMode) && !oidnRunning) {
-        const shouldRun =
-          (sampleIdx >= 2 && oidnLastSpp < 2) ||
-          (sampleIdx >= 8 && oidnLastSpp < 8) ||
-          (sampleIdx >= 24 && oidnLastSpp < 24) ||
-          (sampleIdx >= 64 && oidnLastSpp < 64) ||
-          (sampleIdx >= 128 && oidnLastSpp < 128);
-        if (shouldRun) triggerOidnPass(dMode, sampleIdx);
+      // Continuous real-time OIDN Neural U-Net denoising (runs every frame, including during camera movement!)
+      if (isOidnMode && oidnCache.has(dMode) && !oidnRunning) {
+        if (dragging || moved || sampleIdx !== oidnLastSpp) {
+          triggerOidnPass(dMode, sampleIdx);
+        }
       }
 
       frames++;
