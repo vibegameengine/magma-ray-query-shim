@@ -49,8 +49,8 @@
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="exposure">Exposure</label><span class="val" id="exposure-val">1.55</span></div>
-        <input id="exposure" type="range" min="0.5" max="3.0" step="0.05" value="1.55">
+        <div class="ctrl-row"><label for="exposure">Exposure</label><span class="val" id="exposure-val">1.25</span></div>
+        <input id="exposure" type="range" min="0.5" max="2.5" step="0.05" value="1.25">
       </div>
 
       <div class="ctrl">
@@ -75,7 +75,7 @@
       </div>
 
       <div class="ctrl-row">
-        <label class="toggle-label"><input type="checkbox" id="volumetric" checked> Volumetric Sun Shafts</label>
+        <label class="toggle-label"><input type="checkbox" id="volumetric"> Volumetric Sun Shafts</label>
       </div>
 
       <div class="ctrl-row">
@@ -269,8 +269,8 @@
           let up = clamp(dir.y, 0.0, 1.0);
           let rayleigh = mix(vec3<f32>(0.65, 0.77, 0.96), vec3<f32>(0.12, 0.34, 0.78), pow(up, 0.52));
           let sunCos = max(dot(dir, sunDir), 0.0);
-          let mie = vec3<f32>(1.0, 0.88, 0.68) * (pow(sunCos, 8.0) * 0.35 + pow(sunCos, 48.0) * 0.45);
-          var sky = (rayleigh + mie) * 2.4;
+          let mie = vec3<f32>(1.0, 0.88, 0.68) * (pow(sunCos, 8.0) * 0.25 + pow(sunCos, 48.0) * 0.35);
+          var sky = (rayleigh + mie) * 1.45;
           if (includeSunDisk) {
             sky += vec3<f32>(1.0, 0.97, 0.88) * smoothstep(0.9965, 0.9995, sunCos) * 16.0;
           }
@@ -400,10 +400,8 @@
           let lightChanged = u.cfg.w != 0u;
           let frameIdx = u.cfg.z;
 
-          // Sub-pixel Halton(2,3) jitter for smooth anti-aliased edges (arches, foliage, chains)
-          let hIdx = (frameIdx & 15u) + 1u;
-          let jSub = select(vec2<f32>(halton(hIdx, 2u), halton(hIdx, 3u)), vec2<f32>(0.5), isMoving);
-          let uv = ((px + jSub) / vec2<f32>(u.params.x, u.params.y)) * 2.0 - 1.0;
+          // Pixel-center ray (zero albedo/edge jitter!)
+          let uv = ((px + 0.5) / vec2<f32>(u.params.x, u.params.y)) * 2.0 - 1.0;
           let aspect = u.params.x / u.params.y;
           let fov = u.params.w;
 
@@ -732,20 +730,16 @@
                   let prevMom = momSum / wSum;
                   let prevH = hSum / wSum;
 
-                  // Round 5 (A-SVGF Adaptive Alpha — Schied et al. HPG 2018):
-                  // Detect rapid lighting change (flickering torches / moving sun) and adapt faster without ghosting!
-                  let relDiff = abs(curL - prevMom.x) / (max(prevMom.x, 0.15) + 0.15);
-                  let adaptBoost = clamp((relDiff - 0.6) * 0.25, 0.0, 0.35);
-
+                  // Stable Falcor SVGF temporal integration (no jittery 1-spp adaptBoost!)
                   histLen = min(prevH + 1.0, select(256.0, 32.0, isMoving));
-                  let alpha = max(select(0.004, 0.05, isMoving) + adaptBoost, 1.0 / histLen);
+                  let alpha = max(select(0.004, 0.06, isMoving), 1.0 / histLen);
                   let alphaMom = max(0.2, 1.0 / histLen);
 
                   outIllum = mix(prevInd, rawInd, alpha);
                   outMoments = mix(prevMom, vec2<f32>(curL, curL * curL), alphaMom);
-                  let alphaDir = max(select(0.015, 0.14, isMoving), 1.0 / histLen);
+                  let alphaDir = max(select(0.008, 0.14, isMoving), 1.0 / histLen);
                   outDir = mix(prevDir, rawDir, alphaDir);
-                  outAO = mix(prevAO, rawContactAO, max(select(0.01, 0.08, isMoving), 1.0 / histLen));
+                  outAO = mix(prevAO, rawContactAO, max(select(0.008, 0.08, isMoving), 1.0 / histLen));
                 }
               }
             }
@@ -1283,7 +1277,7 @@
         ...prevCam.fwd, 0,
         ...prevCam.right, 0,
         ...prevCam.up, 0,
-        sdx, sdy, sdz, 13.5,
+        sdx, sdy, sdz, 8.5,
         W, H, now * 0.001, 0.62,
       ], 0);
       ptI[40] = moved ? 1 : 0;
