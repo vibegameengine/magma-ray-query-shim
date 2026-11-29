@@ -49,8 +49,8 @@
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="exposure">Exposure</label><span class="val" id="exposure-val">1.25</span></div>
-        <input id="exposure" type="range" min="0.5" max="2.5" step="0.05" value="1.25">
+        <div class="ctrl-row"><label for="exposure">Exposure</label><span class="val" id="exposure-val">1.50</span></div>
+        <input id="exposure" type="range" min="0.5" max="2.5" step="0.05" value="1.50">
       </div>
 
       <div class="ctrl">
@@ -270,7 +270,7 @@
           let rayleigh = mix(vec3<f32>(0.65, 0.77, 0.96), vec3<f32>(0.12, 0.34, 0.78), pow(up, 0.52));
           let sunCos = max(dot(dir, sunDir), 0.0);
           let mie = vec3<f32>(1.0, 0.88, 0.68) * (pow(sunCos, 8.0) * 0.25 + pow(sunCos, 48.0) * 0.35);
-          var sky = (rayleigh + mie) * 1.45;
+          var sky = (rayleigh + mie) * 1.85;
           if (includeSunDisk) {
             sky += vec3<f32>(1.0, 0.97, 0.88) * smoothstep(0.9965, 0.9995, sunCos) * 16.0;
           }
@@ -437,7 +437,8 @@
             var curOrig = rayOrigin;
             var totalT = 0.0;
 
-            for (var aSkip: u32 = 0u; aSkip < 6u; aSkip++) {
+            let maxSkip = select(6u, 16u, bounce == 0u);
+            for (var aSkip: u32 = 0u; aSkip < maxSkip; aSkip++) {
               var rq: ray_query;
               rayQueryInitialize(&rq, scene, RayDesc(1u, 0xFFu, 0.003, 150.0 - totalT, curOrig, rayDir));
               while (rayQueryProceed(&rq)) {}
@@ -464,7 +465,7 @@
               );
               texSample = textureSampleLevel(albedoArr, texSamp, texUv, i32(matId), 0.0);
               let cutoff = matData[matId * 2u].w;
-              if (cutoff > 0.0 && texSample.a < cutoff) {
+              if (cutoff > 0.0 && texSample.a < cutoff && aSkip + 1u < maxSkip) {
                 curOrig = hitPos + rayDir * 0.002;
                 continue;
               }
@@ -1277,7 +1278,7 @@
         ...prevCam.fwd, 0,
         ...prevCam.right, 0,
         ...prevCam.up, 0,
-        sdx, sdy, sdz, 8.5,
+        sdx, sdy, sdz, 10.5,
         W, H, now * 0.001, 0.62,
       ], 0);
       ptI[40] = moved ? 1 : 0;
