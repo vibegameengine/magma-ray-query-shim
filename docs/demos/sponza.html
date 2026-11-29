@@ -438,6 +438,9 @@
           var primaryN = vec3<f32>(0.0, 1.0, 0.0);
           var primaryRough = 0.8;
           var primaryDepth = 100.0;
+          var primaryCamDir = rayDir;
+          var primarySpecWeight = 0.0;
+          var reflHitDist = 0.0;
           var isSky = 0.0;
           var hitSky = false;
           var rawContactAO = 1.0;
@@ -537,6 +540,8 @@
               primaryN = shadeN;
               primaryRough = rough;
               primaryDepth = totalT;
+            } else if (bounce == 1u && primarySpecWeight > 0.0) {
+              reflHitDist = totalT;
             }
 
             // Next-Event Estimation: direct sunlight with R2 soft-disk jitter + GGX specular
@@ -647,7 +652,9 @@
                 let a2 = max(rough * rough, 0.004);
                 let g1L = (2.0 * ndlSpec) / (ndlSpec + sqrt(a2 * a2 + (1.0 - a2 * a2) * ndlSpec * ndlSpec));
                 let Fh = fresnelSchlick(max(dot(Hvec, V), 0.0), f0);
-                throughput *= mix(vec3<f32>(1.0), albedo, metal) * (Fh * g1L / max(specProb, 0.05));
+                let specGain = min(Fh * g1L / max(specProb, 0.15), vec3<f32>(3.0));
+                throughput *= mix(vec3<f32>(1.0), albedo, metal) * specGain;
+                primarySpecWeight = clamp(1.0 - rough * 2.2, 0.0, 1.0);
               } else {
                 rayDir = sampleCosineHemisphere(shadeN, rBounce);
                 if (bounce > 0u) { throughput *= albedo; }
@@ -702,7 +709,10 @@
           var histLen = 1.0;
 
           if (isSky < 0.5 && !lightChanged && frameIdx > 0u) {
-            let vPrev = primaryPos - u.prevCamPos.xyz;
+            // Virtual reflection parallax reprojection for smooth/mirror surfaces (NVIDIA NRD style)
+            let virtualPos = u.camPos.xyz + primaryCamDir * (primaryDepth + min(reflHitDist, 25.0));
+            let reprojPos = mix(primaryPos, virtualPos, primarySpecWeight * select(0.0, 0.75, isMoving));
+            let vPrev = reprojPos - u.prevCamPos.xyz;
             let zPrev = dot(vPrev, u.prevCamFwd.xyz);
             if (zPrev > 0.02) {
               let xPrev = dot(vPrev, u.prevCamRight.xyz) / (zPrev * aspect * fov);
@@ -916,7 +926,7 @@
 
           let step = i32(u.stepSize);
           // Roughness-aware phiL: preserve sharper glossy reflections on smooth marble/metal!
-          let roughScale = mix(0.45, 1.0, smoothstep(0.08, 0.55, roughC));
+          let roughScale = mix(0.75, 1.0, smoothstep(0.08, 0.55, roughC));
           let phiL = u.phiColor * roughScale * sqrt(max(0.0, 1e-10 + varC)) + 0.02;
           let phiZ = max(zC * 0.02, 0.012) * u.stepSize;
           let phiN = mix(128.0, 24.0, clamp(zC / 20.0, 0.0, 1.0));

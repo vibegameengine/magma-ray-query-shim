@@ -152,14 +152,21 @@
       device.queue.submit([enc.finish()]);
     }
 
-    const outTex = device.createTexture({
+    const makeTex = (fmt) => device.createTexture({
       size: [W, H],
-      format: "rgba8unorm",
+      format: fmt,
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
+    const curColTex = makeTex("rgba16float");
+    const curPosTex = makeTex("rgba32float");
+    const histA = makeTex("rgba16float");
+    const histB = makeTex("rgba16float");
 
-    // Uniforms: 10 vec4s = 160 bytes
     const uniformBuf = device.createBuffer({
+      size: 16 * 10,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const taaUniformBuf = device.createBuffer({
       size: 16 * 10,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
@@ -182,14 +189,26 @@
         };
 
         @group(0) @binding(0) var scene: acceleration_structure;
-        @group(0) @binding(1) var outImg: texture_storage_2d<rgba8unorm, write>;
+        @group(0) @binding(1) var outImg: texture_storage_2d<rgba16float, write>;
         @group(0) @binding(2) var<uniform> u: Uniforms;
         @group(0) @binding(3) var<storage, read> vNormals: array<vec4<f32>>;
+        @group(0) @binding(4) var outPos: texture_storage_2d<rgba32float, write>;
 
-        fn hash2(p: vec2<f32>, seed: f32) -> vec2<f32> {
-          let p3 = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973) + seed * 0.071);
-          let d = dot(p3, p3.yzx + 33.33);
-          return fract((p3.xx + p3.yz) * (p3.zy + d));
+        fn ign(px: vec2<f32>) -> f32 {
+          return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+        }
+        fn hash2(p: vec2<f32>, dim: f32) -> vec2<f32> {
+          let n = f32((u.cfg.w * 5u + u32(dim)) & 1023u) + 1.0;
+          let off = vec2<f32>(ign(p + dim * 17.0), ign(p.yx + dim * 31.0));
+          return fract(off + n * vec2<f32>(0.7548776662, 0.5698402910));
+        }
+        fn halton(idx: u32, base: u32) -> f32 {
+          var f = 1.0; var r = 0.0; var i = idx;
+          for (var k: u32 = 0u; k < 6u; k++) {
+            if (i == 0u) { break; }
+            f = f / f32(base); r = r + f * f32(i % base); i = i / base;
+          }
+          return r;
         }
 
         fn meshTriOffset(cid: u32) -> u32 {
@@ -246,11 +265,18 @@
           let H = u32(u.params.z);
           if (gid.x >= W || gid.y >= H) { return; }
 
-          let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(u.params.y, u.params.z)) * 2.0 - 1.0;
+          let hIdx = (u.cfg.w & 15u) + 1u;
+          let jSub = vec2<f32>(halton(hIdx, 2u), halton(hIdx, 3u));
+          let uv = ((vec2<f32>(f32(gid.x), f32(gid.y)) + jSub) / vec2<f32>(u.params.y, u.params.z)) * 2.0 - 1.0;
           let aspect = u.params.y / u.params.z;
 
           var rayOrigin = u.camPos.xyz;
           var rayDir = normalize(u.camFwd.xyz + u.camRight.xyz * (uv.x * aspect * 0.54) - u.camUp.xyz * (uv.y * 0.54));
+          let primaryDir = rayDir;
+          var primaryPos = vec3<f32>(0.0);
+          var primaryDepth = 100.0;
+          var primaryRefl = 0.0;
+          var reflDist = 0.0;
 
           var radiance = vec3<f32>(0.0);
           var throughput = vec3<f32>(1.0);
@@ -289,12 +315,19 @@
             let mat = getMaterial(cid, hitPos);
             let albedo = mat.xyz;
             let refl = mat.w;
+            if (bounce == 0u) {
+              primaryPos = hitPos;
+              primaryDepth = hit.t;
+              primaryRefl = refl;
+            } else if (bounce == 1u) {
+              reflDist = hit.t;
+            }
 
             // Jittered area-light soft shadow rays
             var shadowSum = 0.0;
             for (var s: u32 = 0u; s < 4u; s++) {
               if (s >= shadowCount) { break; }
-              let rnd = hash2(vec2<f32>(f32(gid.x), f32(gid.y)), f32(bounce * 7u + s * 13u + (u.cfg.w & 63u)));
+              let rnd = hash2(vec2<f32>(f32(gid.x), f32(gid.y)), f32(bounce * 4u + s));
               let samplePt = u.lightPos.xyz + vec3<f32>((rnd.x * 2.0 - 1.0) * u.lightPos.w, 0.0, (rnd.y * 2.0 - 1.0) * u.lightPos.w);
               let toL = samplePt - hitPos;
               let lDist = length(toL);
@@ -335,7 +368,7 @@
             if (max(throughput.x, max(throughput.y, throughput.z)) < 0.02) { break; }
 
             let reflDir = reflect(rayDir, worldN);
-            let rj = hash2(vec2<f32>(f32(gid.x), f32(gid.y)), f32(bounce * 19u + (u.cfg.w & 63u)));
+            let rj = hash2(vec2<f32>(f32(gid.x), f32(gid.y)), f32(bounce * 4u + 16u));
             let surfRough = select(rough, rough * 0.25, cid == 6u);
             rayDir = jitterDir(reflDir, surfRough, rj);
             if (dot(rayDir, worldN) < 0.01) { rayDir = reflDir; }
@@ -344,7 +377,96 @@
 
           let mapped = (radiance * (2.51 * radiance + 0.03)) / (radiance * (2.43 * radiance + 0.59) + 0.14);
           let gamma = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-          textureStore(outImg, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(gamma, 1.0));
+          let ip = vec2<i32>(i32(gid.x), i32(gid.y));
+          let virtualPos = u.camPos.xyz + primaryDir * (primaryDepth + min(reflDist, 20.0));
+          let reprojPos = mix(primaryPos, virtualPos, clamp(primaryRefl * 0.85, 0.0, 0.85));
+          textureStore(outImg, ip, vec4<f32>(gamma, 1.0));
+          textureStore(outPos, ip, vec4<f32>(reprojPos, primaryDepth));
+        }
+      `,
+    });
+
+    const taaShader = device.createShaderModule({
+      code: `
+        struct TaaU {
+          curCamPos: vec4<f32>, curCamFwd: vec4<f32>, curCamRight: vec4<f32>, curCamUp: vec4<f32>,
+          prevCamPos: vec4<f32>, prevCamFwd: vec4<f32>, prevCamRight: vec4<f32>, prevCamUp: vec4<f32>,
+          params: vec4<f32>, // x=W, y=H, z=fov, w=alpha
+          cfg: vec4<u32>,    // x=frameIdx, y=camMoved, z=0, w=0
+        };
+        @group(0) @binding(0) var curT: texture_2d<f32>;
+        @group(0) @binding(1) var prevT: texture_2d<f32>;
+        @group(0) @binding(2) var posT: texture_2d<f32>;
+        @group(0) @binding(3) var linSamp: sampler;
+        @group(0) @binding(4) var outT: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(5) var<uniform> u: TaaU;
+
+        fn toYCoCg(c: vec3<f32>) -> vec3<f32> {
+          return vec3<f32>(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+        }
+        fn fromYCoCg(c: vec3<f32>) -> vec3<f32> {
+          let t = c.x - c.z;
+          return clamp(vec3<f32>(t + c.y, c.x + c.z, t - c.y), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        fn clipAABB(h: vec3<f32>, bMin: vec3<f32>, bMax: vec3<f32>) -> vec3<f32> {
+          let c = 0.5 * (bMin + bMax);
+          let ext = max(0.5 * (bMax - bMin), vec3<f32>(1e-5));
+          let ray = h - c;
+          let uMax = max(abs(ray.x / ext.x), max(abs(ray.y / ext.y), abs(ray.z / ext.z)));
+          return select(h, c + ray / uMax, uMax > 1.0);
+        }
+
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+          let W = i32(u.params.x); let H = i32(u.params.y);
+          if (i32(gid.x) >= W || i32(gid.y) >= H) { return; }
+          let p = vec2<i32>(i32(gid.x), i32(gid.y));
+          let cur = textureLoad(curT, p, 0).rgb;
+          if (u.cfg.x == 0u) { textureStore(outT, p, vec4<f32>(cur, 1.0)); return; }
+
+          var m1 = vec3<f32>(0.0); var m2 = vec3<f32>(0.0);
+          for (var dy: i32 = -1; dy <= 1; dy++) {
+            for (var dx: i32 = -1; dx <= 1; dx++) {
+              let q = clamp(p + vec2<i32>(dx, dy), vec2<i32>(0, 0), vec2<i32>(W - 1, H - 1));
+              let yc = toYCoCg(textureLoad(curT, q, 0).rgb);
+              m1 += yc; m2 += yc * yc;
+            }
+          }
+          m1 /= 9.0; m2 /= 9.0;
+          let sigma = sqrt(max(m2 - m1 * m1, vec3<f32>(0.0)));
+          let gamma = select(1.4, 1.0, u.cfg.y != 0u);
+          let bMin = m1 - sigma * gamma;
+          let bMax = m1 + sigma * gamma;
+
+          var hist = cur;
+          var valid = true;
+          if (u.cfg.y == 0u) {
+            hist = textureLoad(prevT, p, 0).rgb;
+          } else {
+            let p4 = textureLoad(posT, p, 0);
+            if (p4.w < 90.0) {
+              let aspect = u.params.x / u.params.y;
+              let fov = u.params.z;
+              let vCur = p4.xyz - u.curCamPos.xyz; let zCur = dot(vCur, u.curCamFwd.xyz);
+              let vPrev = p4.xyz - u.prevCamPos.xyz; let zPrev = dot(vPrev, u.prevCamFwd.xyz);
+              if (zCur > 0.02 && zPrev > 0.02) {
+                let cUv = vec2<f32>(dot(vCur, u.curCamRight.xyz) / (zCur * aspect * fov), -dot(vCur, u.curCamUp.xyz) / (zCur * fov)) * 0.5 + 0.5;
+                let pUv = vec2<f32>(dot(vPrev, u.prevCamRight.xyz) / (zPrev * aspect * fov), -dot(vPrev, u.prevCamUp.xyz) / (zPrev * fov)) * 0.5 + 0.5;
+                let outUv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / u.params.xy;
+                let prevUv = outUv - (cUv - pUv);
+                if (prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0) {
+                  hist = textureSampleLevel(prevT, linSamp, prevUv, 0.0).rgb;
+                } else { valid = false; }
+              } else { valid = false; }
+            } else { valid = false; }
+          }
+
+          var resolved = cur;
+          if (valid) {
+            let clipped = fromYCoCg(clipAABB(toYCoCg(hist), bMin, bMax));
+            resolved = mix(clipped, cur, u.params.w);
+          }
+          textureStore(outT, p, vec4<f32>(resolved, 1.0));
         }
       `,
     });
@@ -352,9 +474,10 @@
     const rtBgl = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {} },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba8unorm" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba32float" } },
       ],
     });
     const rtPipe = device.createComputePipeline({
@@ -365,13 +488,41 @@
       layout: rtBgl,
       entries: [
         { binding: 0, resource: tlas },
-        { binding: 1, resource: outTex.createView() },
+        { binding: 1, resource: curColTex.createView() },
         { binding: 2, resource: { buffer: uniformBuf } },
         { binding: 3, resource: { buffer: vNormBuf } },
+        { binding: 4, resource: curPosTex.createView() },
       ],
     });
 
-    const blit = RTCommon.createBlitPipeline(device, format, outTex);
+    const linSamp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+    const taaBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, sampler: {} },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      ],
+    });
+    const taaPipe = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [taaBgl] }),
+      compute: { module: taaShader, entryPoint: "main" },
+    });
+    const mkTaaBg = (prevT, nextT) => device.createBindGroup({
+      layout: taaBgl,
+      entries: [
+        { binding: 0, resource: curColTex.createView() },
+        { binding: 1, resource: prevT.createView() },
+        { binding: 2, resource: curPosTex.createView() },
+        { binding: 3, resource: linSamp },
+        { binding: 4, resource: nextT.createView() },
+        { binding: 5, resource: { buffer: taaUniformBuf } },
+      ],
+    });
+    const taaBgs = [mkTaaBg(histA, histB), mkTaaBg(histB, histA)];
+    const blits = [RTCommon.createBlitPipeline(device, format, histB), RTCommon.createBlitPipeline(device, format, histA)];
     const cam = RTCommon.createOrbitCamera(canvas, {
       yaw: 0.0, pitch: 0.05, dist: 8.6, minDist: 3.5, maxDist: 12.0,
       minPitch: -0.35, maxPitch: 0.65, target: [0, 2.7, 0], autoOrbit: 0,
@@ -385,6 +536,8 @@
     const uF32 = new Float32Array(uData);
     const uU32 = new Uint32Array(uData);
 
+    const taaU = new ArrayBuffer(16 * 10), taaF = new Float32Array(taaU), taaI = new Uint32Array(taaU);
+    let prevBasis = null, ping = 0;
     let frames = 0, frameCounter = 0, lastFpsTime = performance.now(), animT = 0, lastNow = performance.now();
 
     function frame(now) {
@@ -393,6 +546,11 @@
       if (animateEl.checked) animT += dt;
 
       const basis = cam.getBasis();
+      if (!prevBasis) prevBasis = basis;
+      const camMoved = cam.dirty;
+      cam.dirty = false;
+      const curFrame = frameCounter++;
+
       uF32.set([
         ...basis.pos, 0,
         ...basis.fwd, 0,
@@ -403,7 +561,7 @@
       uU32[20] = parseInt(bouncesEl.value, 10);
       uU32[21] = parseInt(shadowRaysEl.value, 10);
       uU32[22] = parseInt(matPresetEl.value, 10);
-      uU32[23] = frameCounter++;
+      uU32[23] = curFrame;
       uU32[24] = meshTriOffsets[0];
       uU32[25] = meshTriOffsets[1];
       uU32[26] = meshTriOffsets[2];
@@ -416,6 +574,16 @@
       uF32[36] = 0.0; uF32[37] = 2 * S - 0.04; uF32[38] = 0.0; uF32[39] = 1.05;
       device.queue.writeBuffer(uniformBuf, 0, uData);
 
+      const alpha = camMoved ? 0.24 : (animateEl.checked ? 0.14 : 0.08);
+      taaF.set([
+        ...basis.pos, 0, ...basis.fwd, 0, ...basis.right, 0, ...basis.up, 0,
+        ...prevBasis.pos, 0, ...prevBasis.fwd, 0, ...prevBasis.right, 0, ...prevBasis.up, 0,
+        W, H, 0.54, alpha,
+      ], 0);
+      taaI[36] = curFrame;
+      taaI[37] = camMoved ? 1 : 0;
+      device.queue.writeBuffer(taaUniformBuf, 0, taaU);
+
       const enc = device.createCommandEncoder();
       const id = RTCommon.makeTransform(0, 0, 0);
       const instances = [
@@ -425,25 +593,27 @@
         { blas: blasList[3], transform: id, customIndex: 3 },
         { blas: blasList[4], transform: id, customIndex: 4 },
         { blas: blasList[5], transform: id, customIndex: 5 },
-        // Tall box in back-left
         { blas: blasList[7], transform: RTCommon.makeTransform(-1.25, 1.35, -1.0, 0, 0.32, 0, 1), customIndex: 8 },
-        // Rotating accent cube in front-right
         { blas: blasList[8], transform: RTCommon.makeTransform(1.25, 0.95 + Math.sin(animT * 1.8) * 0.22, 0.75, animT * 0.4, animT * 0.7, 0, 0.85), customIndex: 9 },
-        // Central hovering mirror sphere
         { blas: blasList[6], transform: RTCommon.makeTransform(-0.15, 1.45 + Math.sin(animT * 1.4) * 0.35, 0.2, 0, animT * 0.3, 0, 0.95), customIndex: 6 },
-        // Orbiting glossy gold/chrome sphere
         { blas: blasList[6], transform: RTCommon.makeTransform(Math.cos(animT * 1.1) * 1.55, 3.25 + Math.cos(animT * 1.7) * 0.3, Math.sin(animT * 1.1) * 1.35, 0, 0, 0, 0.62), customIndex: 7 },
       ];
       enc.buildAccelerationStructures([], [{ tlas, instances }]);
 
+      const wgX = Math.ceil(W / 8), wgY = Math.ceil(H / 8);
       const cpass = enc.beginComputePass();
       cpass.setPipeline(rtPipe);
       cpass.setBindGroup(0, rtBg);
-      cpass.dispatchWorkgroups(Math.ceil(W / 8), Math.ceil(H / 8));
+      cpass.dispatchWorkgroups(wgX, wgY);
+      cpass.setPipeline(taaPipe);
+      cpass.setBindGroup(0, taaBgs[ping]);
+      cpass.dispatchWorkgroups(wgX, wgY);
       cpass.end();
 
-      blit.encode(enc, ctx);
+      blits[ping].encode(enc, ctx);
       device.queue.submit([enc.finish()]);
+      prevBasis = basis;
+      ping ^= 1;
 
       frames++;
       if (now - lastFpsTime >= 500) {
