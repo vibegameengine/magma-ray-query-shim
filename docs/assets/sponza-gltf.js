@@ -54,11 +54,11 @@ window.SponzaGLTF = (function () {
     const tasks = gltf.materials.map(async (mat, mi) => {
       const pbr = mat.pbrMetallicRoughness || {};
       const bf = pbr.baseColorFactor || [1, 1, 1, 1];
-      const rough = pbr.roughnessFactor !== undefined ? pbr.roughnessFactor : 0.78;
+      const alphaCutoff = mat.alphaMode === "MASK" ? (mat.alphaCutoff !== undefined ? mat.alphaCutoff : 0.5) : 0.0;
       matParams[mi * 4 + 0] = bf[0];
       matParams[mi * 4 + 1] = bf[1];
       matParams[mi * 4 + 2] = bf[2];
-      matParams[mi * 4 + 3] = rough;
+      matParams[mi * 4 + 3] = alphaCutoff;
 
       const texRef = pbr.baseColorTexture;
       if (texRef !== undefined) {

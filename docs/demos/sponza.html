@@ -34,13 +34,13 @@
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="sunElev">Sun Elevation</label><span class="val" id="sunElev-val">68°</span></div>
-        <input id="sunElev" type="range" min="18" max="82" step="1" value="68">
+        <div class="ctrl-row"><label for="sunElev">Sun Elevation</label><span class="val" id="sunElev-val">73°</span></div>
+        <input id="sunElev" type="range" min="18" max="82" step="1" value="73">
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="sunAzim">Sun Azimuth</label><span class="val" id="sunAzim-val">22°</span></div>
-        <input id="sunAzim" type="range" min="-80" max="80" step="1" value="22">
+        <div class="ctrl-row"><label for="sunAzim">Sun Azimuth</label><span class="val" id="sunAzim-val">72°</span></div>
+        <input id="sunAzim" type="range" min="-80" max="80" step="1" value="72">
       </div>
 
       <div class="ctrl">
@@ -116,17 +116,18 @@
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
 
-    // Clean SVGF Architecture:
-    // - rawIrradTex: current 1-spp demodulated irradiance (for raw split-screen comparison)
-    // - histA / histB: UNBLURRED temporally reprojected irradiance history (rgb = irrad, a = frameCount)
+    // Clean SVGF Architecture with Direct / Indirect Split:
+    // - directTex: sharp direct sunlight + soft penumbra (temporally accumulated, NEVER spatially blurred -> crisp shadows in motion!)
+    // - histA / histB: UNBLURRED temporally reprojected INDIRECT GI history (rgb = indirect, a = frameCount)
     // - posA/B, normA/B: world hitPos+depth and world normal for geometry-verified reprojection
-    // - filtA / filtB: separate 3-pass A-Trous output (never feeds back into history -> zero blur buildup!)
-    const rawIrradTex = makeTex("rgba16float");
-    const albedoTex   = makeTex("rgba16float");
+    // - filtA / filtB: separate 3-pass A-Trous output on INDIRECT GI only!
+    const directA   = makeTex("rgba16float");
+    const directB   = makeTex("rgba16float");
+    const albedoTex = makeTex("rgba16float");
     const histA = makeTex("rgba16float");
     const histB = makeTex("rgba16float");
-    const posA  = makeTex("rgba16float");
-    const posB  = makeTex("rgba16float");
+    const posA  = makeTex("rgba32float");
+    const posB  = makeTex("rgba32float");
     const normA = makeTex("rgba16float");
     const normB = makeTex("rgba16float");
     const filtA = makeTex("rgba16float");
@@ -165,10 +166,10 @@
         @group(0) @binding(2) var prevPosT: texture_2d<f32>;
         @group(0) @binding(3) var prevNormT: texture_2d<f32>;
         @group(0) @binding(4) var nextHistOut: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(5) var curPosOut: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(5) var curPosOut: texture_storage_2d<rgba32float, write>;
         @group(0) @binding(6) var curNormOut: texture_storage_2d<rgba16float, write>;
         @group(0) @binding(7) var albedoOut: texture_storage_2d<rgba16float, write>;
-        @group(0) @binding(8) var rawOut: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(8) var directOut: texture_storage_2d<rgba16float, write>;
         @group(0) @binding(9) var<uniform> u: PTUniforms;
         @group(0) @binding(10) var<storage, read> vAttr: array<vec4<f32>>;
         @group(0) @binding(11) var<storage, read> indices: array<u32>;
@@ -176,6 +177,7 @@
         @group(0) @binding(13) var<storage, read> matParams: array<vec4<f32>>;
         @group(0) @binding(14) var albedoArr: texture_2d_array<f32>;
         @group(0) @binding(15) var texSamp: sampler;
+        @group(0) @binding(16) var prevDirectT: texture_2d<f32>;
 
         fn pcg(v: u32) -> u32 {
           var state = v * 747796405u + 2891336453u;
@@ -230,7 +232,8 @@
           let sunCol = vec3<f32>(1.0, 0.93, 0.80) * u.sunDir.w;
           let maxBounces = u.cfg.y;
 
-          var irradiance = vec3<f32>(0.0);
+          var directLight = vec3<f32>(0.0);
+          var indirectLight = vec3<f32>(0.0);
           var throughput = vec3<f32>(1.0);
           var primaryAlbedo = vec3<f32>(1.0);
           var primaryPos = vec3<f32>(0.0);
@@ -242,56 +245,77 @@
           for (var bounce: u32 = 0u; bounce < 4u; bounce++) {
             if (bounce >= maxBounces) { break; }
 
-            var rq: ray_query;
-            rayQueryInitialize(&rq, scene, RayDesc(1u, 0xFFu, 0.004, 150.0, rayOrigin, rayDir));
-            while (rayQueryProceed(&rq)) {}
-            let hit = rayQueryGetCommittedIntersection(&rq);
+            // Trace ray with alpha-mask pass-through for foliage/leaves/chains
+            var hit: RayIntersection;
+            var hitPos = vec3<f32>(0.0);
+            var matId = 0u;
+            var worldN = vec3<f32>(0.0, 1.0, 0.0);
+            var texSample = vec4<f32>(1.0);
+            var gotHit = false;
+            var curOrig = rayOrigin;
+            var totalT = 0.0;
 
-            if (hit.kind == 0u) {
+            for (var aSkip: u32 = 0u; aSkip < 6u; aSkip++) {
+              var rq: ray_query;
+              rayQueryInitialize(&rq, scene, RayDesc(1u, 0xFFu, 0.003, 150.0 - totalT, curOrig, rayDir));
+              while (rayQueryProceed(&rq)) {}
+              hit = rayQueryGetCommittedIntersection(&rq);
+              if (hit.kind == 0u) { break; }
+
+              hitPos = curOrig + rayDir * hit.t;
+              totalT += hit.t;
+              let gTri = hit.primitive_index;
+              matId = triMatIds[gTri];
+              let i0 = indices[gTri * 3u + 0u];
+              let i1 = indices[gTri * 3u + 1u];
+              let i2 = indices[gTri * 3u + 2u];
+
+              let a0 = vAttr[i0 * 2u]; let b0 = vAttr[i0 * 2u + 1u];
+              let a1 = vAttr[i1 * 2u]; let b1 = vAttr[i1 * 2u + 1u];
+              let a2 = vAttr[i2 * 2u]; let b2 = vAttr[i2 * 2u + 1u];
+
+              let bary = hit.barycentrics;
+              let w0 = 1.0 - bary.x - bary.y;
+              let texUv = vec2<f32>(
+                a0.w * w0 + a1.w * bary.x + a2.w * bary.y,
+                b0.x * w0 + b1.x * bary.x + b2.x * bary.y
+              );
+              texSample = textureSampleLevel(albedoArr, texSamp, texUv, i32(matId), 0.0);
+              let cutoff = matParams[matId].w;
+              if (cutoff > 0.0 && texSample.a < cutoff) {
+                curOrig = hitPos + rayDir * 0.002;
+                continue;
+              }
+              worldN = normalize(a0.xyz * w0 + a1.xyz * bary.x + a2.xyz * bary.y);
+              if (dot(worldN, rayDir) > 0.0) { worldN = -worldN; }
+              gotHit = true;
+              break;
+            }
+
+            if (!gotHit) {
               let sky = skyRadiance(rayDir, sunDir, bounce == 0u);
               if (bounce == 0u) {
                 primaryAlbedo = sky;
-                irradiance = vec3<f32>(1.0);
+                directLight = vec3<f32>(1.0);
                 isSky = 1.0;
               } else {
-                irradiance += throughput * sky;
+                indirectLight += throughput * sky;
               }
               hitSky = true;
               break;
             }
 
-            let hitPos = rayOrigin + rayDir * hit.t;
-            let gTri = hit.primitive_index;
-            let matId = triMatIds[gTri];
-            let i0 = indices[gTri * 3u + 0u];
-            let i1 = indices[gTri * 3u + 1u];
-            let i2 = indices[gTri * 3u + 2u];
-
-            let a0 = vAttr[i0 * 2u]; let b0 = vAttr[i0 * 2u + 1u];
-            let a1 = vAttr[i1 * 2u]; let b1 = vAttr[i1 * 2u + 1u];
-            let a2 = vAttr[i2 * 2u]; let b2 = vAttr[i2 * 2u + 1u];
-
-            let bary = hit.barycentrics;
-            let w0 = 1.0 - bary.x - bary.y;
-            var worldN = normalize(a0.xyz * w0 + a1.xyz * bary.x + a2.xyz * bary.y);
-            if (dot(worldN, rayDir) > 0.0) { worldN = -worldN; }
-
-            let texUv = vec2<f32>(
-              a0.w * w0 + a1.w * bary.x + a2.w * bary.y,
-              b0.x * w0 + b1.x * bary.x + b2.x * bary.y
-            );
-            let texCol = textureSampleLevel(albedoArr, texSamp, texUv, i32(matId), 0.0).rgb;
             let mp = matParams[matId];
-            let albedo = max(texCol * mp.rgb, vec3<f32>(0.03));
+            let albedo = max(texSample.rgb * mp.rgb, vec3<f32>(0.03));
 
             if (bounce == 0u) {
               primaryAlbedo = albedo;
               primaryPos = hitPos;
               primaryN = worldN;
-              primaryDepth = hit.t;
+              primaryDepth = totalT;
             }
 
-            // Next-Event Estimation: direct sunlight
+            // Next-Event Estimation: direct sunlight with alpha-tested shadow ray
             let upS = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sunDir.y) > 0.9);
             let tS = normalize(cross(upS, sunDir));
             let bS = cross(sunDir, tS);
@@ -300,13 +324,41 @@
             let jitterSun = normalize(sunDir + (tS * cos(ang) + bS * sin(ang)) * rad);
             let ndl = max(dot(worldN, jitterSun), 0.0);
             if (ndl > 0.0) {
-              var sq: ray_query;
-              rayQueryInitialize(&sq, scene, RayDesc(5u, 0xFFu, 0.01, 100.0, hitPos + worldN * 0.01, jitterSun));
-              while (rayQueryProceed(&sq)) {}
-              if (rayQueryGetCommittedIntersection(&sq).kind == 0u) {
-                let bounceAlbedo = select(albedo, vec3<f32>(1.0), bounce == 0u);
-                let contrib = throughput * bounceAlbedo * (ndl / 3.14159265) * sunCol;
-                irradiance += select(min(contrib, vec3<f32>(2.5)), contrib, bounce == 0u);
+              var occluded = false;
+              var sOrig = hitPos + worldN * 0.01;
+              for (var sSkip: u32 = 0u; sSkip < 4u; sSkip++) {
+                var sq: ray_query;
+                rayQueryInitialize(&sq, scene, RayDesc(1u, 0xFFu, 0.004, 100.0, sOrig, jitterSun));
+                while (rayQueryProceed(&sq)) {}
+                let sh = rayQueryGetCommittedIntersection(&sq);
+                if (sh.kind == 0u) { break; }
+                let sMat = triMatIds[sh.primitive_index];
+                let sCut = matParams[sMat].w;
+                if (sCut > 0.0) {
+                  let si0 = indices[sh.primitive_index * 3u + 0u];
+                  let si1 = indices[sh.primitive_index * 3u + 1u];
+                  let si2 = indices[sh.primitive_index * 3u + 2u];
+                  let sb = sh.barycentrics;
+                  let sw0 = 1.0 - sb.x - sb.y;
+                  let sUv = vec2<f32>(
+                    vAttr[si0 * 2u].w * sw0 + vAttr[si1 * 2u].w * sb.x + vAttr[si2 * 2u].w * sb.y,
+                    vAttr[si0 * 2u + 1u].x * sw0 + vAttr[si1 * 2u + 1u].x * sb.x + vAttr[si2 * 2u + 1u].x * sb.y
+                  );
+                  if (textureSampleLevel(albedoArr, texSamp, sUv, i32(sMat), 0.0).a < sCut) {
+                    sOrig = sOrig + jitterSun * (sh.t + 0.003);
+                    continue;
+                  }
+                }
+                occluded = true;
+                break;
+              }
+              if (!occluded) {
+                if (bounce == 0u) {
+                  directLight += (ndl / 3.14159265) * sunCol;
+                } else {
+                  let contrib = throughput * albedo * (ndl / 3.14159265) * sunCol;
+                  indirectLight += min(contrib, vec3<f32>(2.5));
+                }
               }
             }
 
@@ -319,16 +371,17 @@
             rayOrigin = hitPos + worldN * 0.01;
           }
 
-          // Subtle multi-bounce sky fill floor so deep unlit alcoves retain clean form instead of pitch black noise
           if (isSky < 0.5 && !hitSky) {
-            irradiance += throughput * vec3<f32>(0.08, 0.09, 0.12);
+            indirectLight += throughput * vec3<f32>(0.08, 0.09, 0.12);
           }
 
-          let rawCol = min(irradiance, vec3<f32>(6.0));
-          var accum = rawCol;
+          let rawInd = min(indirectLight, vec3<f32>(4.0));
+          let rawDir = min(directLight, vec3<f32>(6.0));
+          var accumInd = rawInd;
+          var accumDir = rawDir;
           var hist = 1.0;
 
-          // --- Clean Geometry-Verified Temporal Reprojection (NO 1-spp noise clamping!) ---
+          // --- Clean Geometry-Verified Temporal Reprojection (Direct & Indirect separately!) ---
           if (isSky < 0.5 && !lightChanged && u.cfg.z > 0u) {
             let vPrev = primaryPos - u.prevCamPos.xyz;
             let zPrev = dot(vPrev, u.prevCamFwd.xyz);
@@ -341,22 +394,26 @@
                 let base = vec2<i32>(floor(fPos));
                 let frac = fract(fPos);
 
-                var hSum = vec3<f32>(0.0);
+                var indSum = vec3<f32>(0.0);
+                var dirSum = vec3<f32>(0.0);
                 var fSum = 0.0;
                 var wSum = 0.0;
-                let posThresh = max(0.08, primaryDepth * 0.035);
+                let posThresh = max(0.10, primaryDepth * 0.06);
+                let normThresh = mix(0.88, 0.72, clamp(primaryDepth / 20.0, 0.0, 1.0));
 
                 for (var dy: i32 = 0; dy <= 1; dy++) {
                   for (var dx: i32 = 0; dx <= 1; dx++) {
                     let q = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0, 0), vec2<i32>(i32(W) - 1, i32(H) - 1));
                     let pp = textureLoad(prevPosT, q, 0);
                     let pn = textureLoad(prevNormT, q, 0).xyz;
-                    if (pp.w < 90.0 && dot(primaryN, pn) > 0.88 && length(primaryPos - pp.xyz) < posThresh) {
+                    if (pp.w < 90.0 && dot(primaryN, pn) > normThresh && length(primaryPos - pp.xyz) < posThresh) {
                       let bx = select(1.0 - frac.x, frac.x, dx == 1);
                       let by = select(1.0 - frac.y, frac.y, dy == 1);
                       let bw = bx * by;
                       let ph = textureLoad(prevHistT, q, 0);
-                      hSum += ph.rgb * bw;
+                      let pd = textureLoad(prevDirectT, q, 0).rgb;
+                      indSum += ph.rgb * bw;
+                      dirSum += pd * bw;
                       fSum += ph.a * bw;
                       wSum += bw;
                     }
@@ -364,23 +421,28 @@
                 }
 
                 if (wSum > 0.05) {
-                  let prevCol = hSum / wSum;
+                  let prevInd = indSum / wSum;
+                  let prevDir = dirSum / wSum;
                   let prevF = fSum / wSum;
-                  let maxF = select(256.0, 28.0, isMoving);
+                  let maxF = select(512.0, 28.0, isMoving);
                   hist = min(prevF + 1.0, maxF);
                   let alpha = 1.0 / hist;
-                  accum = mix(prevCol, rawCol, alpha);
+                  accumInd = mix(prevInd, rawInd, alpha);
+                  // Direct sunlight converges fast (soft penumbra stays razor-crisp in motion!)
+                  let alphaDir = max(select(0.01, 0.18, isMoving), alpha);
+                  accumDir = mix(prevDir, rawDir, alphaDir);
                 }
               }
             }
           }
 
           let ip = vec2<i32>(i32(gid.x), i32(gid.y));
-          textureStore(nextHistOut, ip, vec4<f32>(accum, hist));
+          textureStore(nextHistOut, ip, vec4<f32>(accumInd, hist));
           textureStore(curPosOut, ip, vec4<f32>(primaryPos, primaryDepth));
           textureStore(curNormOut, ip, vec4<f32>(primaryN, 0.0));
           textureStore(albedoOut, ip, vec4<f32>(primaryAlbedo, isSky));
-          textureStore(rawOut, ip, vec4<f32>(rawCol, 1.0));
+          // Store temporally-accumulated crisp direct light in rgb, raw 1-spp total luma hint in a
+          textureStore(directOut, ip, vec4<f32>(accumDir, dot(rawDir + rawInd, vec3<f32>(0.333))));
         }
       `,
     });
@@ -415,18 +477,16 @@
           }
 
           let hist = max(c0.a, 1.0);
-          // Fade out spatial filter smoothly as temporal history converges (> 48 spp -> razor sharp)
-          let filterStrength = clamp(1.0 - (hist - 12.0) / 48.0, 0.0, 1.0);
-          if (filterStrength <= 0.01) {
-            textureStore(outCol, p, c0);
-            return;
-          }
+          // Smoothly reduce spatial filter weight as temporal history grows, keeping a gentle floor
+          // so noise never reappears after stopping camera motion (albedo stays 100% crisp via demodulation).
+          let filterStrength = clamp(1.0 - (hist - 24.0) / 240.0, 0.25, 1.0);
 
           let kernel = array<f32, 3>(1.0, 2.0 / 3.0, 1.0 / 6.0);
           var sum = c0.rgb;
           var wSum = 1.0;
           let step = i32(u.step);
-          let depthTol = max(z0 * 0.04, 0.03);
+          let depthTol = max(z0 * 0.06, 0.04);
+          let nPow = mix(32.0, 8.0, clamp(z0 / 20.0, 0.0, 1.0));
 
           for (var dy: i32 = -2; dy <= 2; dy++) {
             for (var dx: i32 = -2; dx <= 2; dx++) {
@@ -437,7 +497,7 @@
               let nq = textureLoad(normT, q, 0).xyz;
               let cq = textureLoad(inCol, q, 0).rgb;
 
-              let wN = pow(max(0.0, dot(n0, nq)), 32.0);
+              let wN = pow(max(0.0, dot(n0, nq)), nPow);
               let wZ = clamp(1.0 - abs(pq.w - z0) / depthTol, 0.0, 1.0);
               let kW = kernel[abs(dx)] * kernel[abs(dy)];
               let w = kW * wN * wZ * filterStrength;
@@ -450,15 +510,16 @@
       `,
     });
 
-    // --- Pass 3: Remodulate Crisp Albedo * Denoised Irradiance + ACES Filmic ---
+    // --- Pass 3: Recombine Crisp Direct Shadows + Denoised Indirect GI * Albedo + ACES ---
     const blitShader = device.createShaderModule({
       code: `
         struct BlitU { exposure: f32, splitX: f32, useDenoise: f32, pad: f32 };
         @group(0) @binding(0) var samp: sampler;
-        @group(0) @binding(1) var rawIrrad: texture_2d<f32>;
-        @group(0) @binding(2) var denIrrad: texture_2d<f32>;
+        @group(0) @binding(1) var directT: texture_2d<f32>;
+        @group(0) @binding(2) var denIndT: texture_2d<f32>;
         @group(0) @binding(3) var albedoT: texture_2d<f32>;
         @group(0) @binding(4) var<uniform> u: BlitU;
+        @group(0) @binding(5) var rawIndT: texture_2d<f32>;
 
         struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
@@ -470,10 +531,11 @@
         }
         @fragment fn fs(inp: VSOut) -> @location(0) vec4<f32> {
           let alb = textureSample(albedoT, samp, inp.uv);
-          let rawI = textureSample(rawIrrad, samp, inp.uv).rgb;
-          let denI = textureSample(denIrrad, samp, inp.uv).rgb;
+          let dirL = textureSample(directT, samp, inp.uv).rgb;
+          let denInd = textureSample(denIndT, samp, inp.uv).rgb;
+          let rawInd = textureSample(rawIndT, samp, inp.uv).rgb;
           let showDen = (u.useDenoise > 0.5) && (inp.uv.x <= u.splitX);
-          let light = select(rawI, denI, showDen);
+          let light = dirL + select(rawInd, denInd, showDen);
           var hdr = select(alb.rgb * light, alb.rgb, alb.a > 0.5) * u.exposure;
           let mapped = (hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14);
           var col = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
@@ -494,7 +556,7 @@
         { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
-        { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba32float" } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
@@ -505,13 +567,14 @@
         { binding: 13, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 14, visibility: GPUShaderStage.COMPUTE, texture: { viewDimension: "2d-array" } },
         { binding: 15, visibility: GPUShaderStage.COMPUTE, sampler: {} },
+        { binding: 16, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
       ],
     });
     const ptPipe = device.createComputePipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [ptBgl] }),
       compute: { module: ptShader, entryPoint: "main" },
     });
-    const makePtBg = (pHist, pPos, pNrm, nHist, cPos, cNrm) => device.createBindGroup({
+    const makePtBg = (pHist, pDir, pPos, pNrm, nHist, nDir, cPos, cNrm) => device.createBindGroup({
       layout: ptBgl,
       entries: [
         { binding: 0, resource: scene.tlas },
@@ -522,7 +585,7 @@
         { binding: 5, resource: cPos.createView() },
         { binding: 6, resource: cNrm.createView() },
         { binding: 7, resource: albedoTex.createView() },
-        { binding: 8, resource: rawIrradTex.createView() },
+        { binding: 8, resource: nDir.createView() },
         { binding: 9, resource: { buffer: ptUniformBuf } },
         { binding: 10, resource: { buffer: scene.vAttrBuf } },
         { binding: 11, resource: { buffer: scene.idxAttrBuf } },
@@ -530,10 +593,11 @@
         { binding: 13, resource: { buffer: scene.matBuf } },
         { binding: 14, resource: scene.texArray.createView({ dimension: "2d-array" }) },
         { binding: 15, resource: texSamp },
+        { binding: 16, resource: pDir.createView() },
       ],
     });
-    const ptBg0 = makePtBg(histA, posA, normA, histB, posB, normB);
-    const ptBg1 = makePtBg(histB, posB, normB, histA, posA, normA);
+    const ptBg0 = makePtBg(histA, directA, posA, normA, histB, directB, posB, normB);
+    const ptBg1 = makePtBg(histB, directB, posB, normB, histA, directA, posA, normA);
 
     const atrousBgl = device.createBindGroupLayout({
       entries: [
@@ -564,16 +628,19 @@
       primitive: { topology: "triangle-list" },
     });
     const linearSamp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
-    const blitBg = device.createBindGroup({
+    const makeBlitBg = (dirT, rawIndT) => device.createBindGroup({
       layout: blitPipe.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: linearSamp },
-        { binding: 1, resource: rawIrradTex.createView() },
+        { binding: 1, resource: dirT.createView() },
         { binding: 2, resource: filtA.createView() },
         { binding: 3, resource: albedoTex.createView() },
         { binding: 4, resource: { buffer: blitUniformBuf } },
+        { binding: 5, resource: rawIndT.createView() },
       ],
     });
+    const blitBg0 = makeBlitBg(directB, histB);
+    const blitBg1 = makeBlitBg(directA, histA);
 
     const presets = [
       { pos: [-9.2, 1.85, -0.35], yaw: 1.57, pitch: 0.06 },
@@ -665,7 +732,7 @@
         ...prevCam.fwd, 0,
         ...prevCam.right, 0,
         ...prevCam.up, 0,
-        sdx, sdy, sdz, 12.5,
+        sdx, sdy, sdz, 16.0,
         W, H, now * 0.001, 0.62,
       ], 0);
       ptI[40] = moved ? 1 : 0;
@@ -709,7 +776,7 @@
         }],
       });
       rpass.setPipeline(blitPipe);
-      rpass.setBindGroup(0, blitBg);
+      rpass.setBindGroup(0, ping === 0 ? blitBg0 : blitBg1);
       rpass.draw(3);
       rpass.end();
 
