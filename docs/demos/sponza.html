@@ -49,8 +49,8 @@
       </div>
 
       <div class="ctrl">
-        <div class="ctrl-row"><label for="exposure">Exposure</label><span class="val" id="exposure-val">1.85</span></div>
-        <input id="exposure" type="range" min="0.5" max="3.0" step="0.05" value="1.85">
+        <div class="ctrl-row"><label for="exposure">Exposure</label><span class="val" id="exposure-val">1.55</span></div>
+        <input id="exposure" type="range" min="0.5" max="3.0" step="0.05" value="1.55">
       </div>
 
       <div class="ctrl">
@@ -72,6 +72,18 @@
           <option value="5">PBR World Normals</option>
           <option value="6">PBR Albedo</option>
         </select>
+      </div>
+
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="volumetric" checked> Volumetric Sun Shafts</label>
+      </div>
+
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="braziers"> Brazier Torches (RIS)</label>
+      </div>
+
+      <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="cinematic"> Cinematic Camera Tour</label>
       </div>
 
       <div class="ctrl-row">
@@ -106,6 +118,9 @@
     const exposureEl = document.getElementById("exposure");
     const toneMapEl = document.getElementById("toneMap");
     const aovViewEl = document.getElementById("aovView");
+    const braziersEl = document.getElementById("braziers");
+    const volumetricEl = document.getElementById("volumetric");
+    const cinematicEl = document.getElementById("cinematic");
     const denoiseEl = document.getElementById("denoise");
     const splitEl = document.getElementById("split");
     const forceSwEl = document.getElementById("forceSw");
@@ -278,14 +293,25 @@
           return normalize(basis[0] * (cos(phi) * sinT) + basis[1] * (sin(phi) * sinT) + basis[2] * cosT);
         }
 
-        // Walter et al. 2007 GGX Microfacet Sampling
-        fn sampleGGX(n: vec3<f32>, rough: f32, r: vec2<f32>) -> vec3<f32> {
+        // Eric Heitz, JCGT 2018: "Sampling the GGX Distribution of Visible Normals" (VNDF)
+        // Eliminates below-horizon samples & grazing-angle fireflies vs Walter 2007.
+        fn sampleGGXVNDF(n: vec3<f32>, vWorld: vec3<f32>, rough: f32, r: vec2<f32>) -> vec3<f32> {
           let a = max(rough * rough, 0.004);
-          let phi = 2.0 * PI * r.x;
-          let cosT = sqrt((1.0 - r.y) / (1.0 + (a * a - 1.0) * r.y));
-          let sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
           let basis = buildBasis(n);
-          return normalize(basis[0] * (cos(phi) * sinT) + basis[1] * (sin(phi) * sinT) + basis[2] * cosT);
+          let Ve = vec3<f32>(dot(vWorld, basis[0]), dot(vWorld, basis[1]), max(dot(vWorld, basis[2]), 0.001));
+          let Vh = normalize(vec3<f32>(a * Ve.x, a * Ve.y, Ve.z));
+          let lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+          let T1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-Vh.y, Vh.x, 0.0) * inverseSqrt(lensq), lensq > 1e-7);
+          let T2 = cross(Vh, T1);
+          let rad = sqrt(r.x);
+          let phi = 2.0 * PI * r.y;
+          let t1 = rad * cos(phi);
+          var t2 = rad * sin(phi);
+          let s = 0.5 * (1.0 + Vh.z);
+          t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+          let Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+          let Ne = normalize(vec3<f32>(a * Nh.x, a * Nh.y, max(0.0, Nh.z)));
+          return normalize(basis[0] * Ne.x + basis[1] * Ne.y + basis[2] * Ne.z);
         }
 
         fn fresnelSchlick(cosTheta: f32, f0: vec3<f32>) -> vec3<f32> {
@@ -349,6 +375,20 @@
           return true;
         }
 
+        // Round 6: Halton(2,3) low-discrepancy sub-pixel jitter (Brian Karis, SIGGRAPH 2014)
+        fn halton(idx: u32, base: u32) -> f32 {
+          var f = 1.0;
+          var r = 0.0;
+          var i = idx;
+          for (var k: u32 = 0u; k < 6u; k++) {
+            if (i == 0u) { break; }
+            f = f / f32(base);
+            r = r + f * f32(i % base);
+            i = i / base;
+          }
+          return r;
+        }
+
         @compute @workgroup_size(8, 8)
         fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           let W = u32(u.params.x);
@@ -360,7 +400,10 @@
           let lightChanged = u.cfg.w != 0u;
           let frameIdx = u.cfg.z;
 
-          let uv = ((px + 0.5) / vec2<f32>(u.params.x, u.params.y)) * 2.0 - 1.0;
+          // Sub-pixel Halton(2,3) jitter for smooth anti-aliased edges (arches, foliage, chains)
+          let hIdx = (frameIdx & 15u) + 1u;
+          let jSub = select(vec2<f32>(halton(hIdx, 2u), halton(hIdx, 3u)), vec2<f32>(0.5), isMoving);
+          let uv = ((px + jSub) / vec2<f32>(u.params.x, u.params.y)) * 2.0 - 1.0;
           let aspect = u.params.x / u.params.y;
           let fov = u.params.w;
 
@@ -380,6 +423,7 @@
           var primaryDepth = 100.0;
           var isSky = 0.0;
           var hitSky = false;
+          var rawContactAO = 1.0;
 
           for (var bounce: u32 = 0u; bounce < 4u; bounce++) {
             if (bounce >= maxBounces) { break; }
@@ -499,6 +543,76 @@
               }
             }
 
+            // Round 3: RIS (Resampled Importance Sampling — Talbot 2005 / ReSTIR DI Bitterli 2020)
+            // Soft spherical flame (r = 0.22m) inside Sponza braziers -> natural soft shadows, balanced warmth!
+            if (bounce == 0u && u.pad.x != 0u) {
+              let bPos = array<vec3<f32>, 4>(
+                vec3<f32>(-4.95, 1.56, -1.45),
+                vec3<f32>( 3.95, 1.56, -1.45),
+                vec3<f32>(-4.95, 1.56,  1.15),
+                vec3<f32>( 3.95, 1.56,  1.15)
+              );
+              let rRis = r2Sample(px, frameIdx, 7u);
+              let rSph = r2Sample(px, frameIdx, 8u);
+              let sPhi = 2.0 * PI * rSph.x;
+              let sCos = rSph.y * 2.0 - 1.0;
+              let sSin = sqrt(max(0.0, 1.0 - sCos * sCos));
+              let flameJitter = vec3<f32>(sSin * cos(sPhi), sCos, sSin * sin(sPhi)) * 0.22;
+
+              var wSum = 0.0;
+              var chosenP = 0.0;
+              var chosenL = vec3<f32>(0.0, 1.0, 0.0);
+              var chosenDist = 1.0;
+              var chosenI = 0.0;
+
+              for (var li: u32 = 0u; li < 4u; li++) {
+                let targetPt = bPos[li] + flameJitter;
+                let toB = targetPt - hitPos;
+                let d2 = dot(toB, toB);
+                let dist = sqrt(d2);
+                let L = toB / max(dist, 1e-4);
+                let ndlB = max(dot(shadeN, L), 0.0);
+                let flicker = 1.0 + 0.08 * sin(u.params.z * 6.0 + f32(li) * 2.1);
+                let inten = 2.2 * flicker / (d2 + 0.65);
+                let pHat = ndlB * inten;
+                wSum += pHat;
+                let rnd = fract(rRis.x + f32(li) * 0.6180339887);
+                if (pHat > 0.0 && rnd * wSum < pHat) {
+                  chosenP = pHat;
+                  chosenL = L;
+                  chosenDist = dist;
+                  chosenI = inten;
+                }
+              }
+
+              if (chosenP > 0.002) {
+                var bq: ray_query;
+                rayQueryInitialize(&bq, scene, RayDesc(5u, 0xFFu, 0.02, max(chosenDist - 0.28, 0.02), hitPos + geomN * 0.01, chosenL));
+                while (rayQueryProceed(&bq)) {}
+                if (rayQueryGetCommittedIntersection(&bq).kind == 0u) {
+                  let W_ris = wSum / chosenP;
+                  let fireCol = vec3<f32>(1.0, 0.46, 0.14) * chosenI * W_ris;
+                  let ndlB = max(dot(shadeN, chosenL), 0.0);
+                  let specB = evalGGXDirect(shadeN, V, chosenL, rough, f0) / max(albedo, vec3<f32>(0.08));
+                  directLight += (vec3<f32>((1.0 - metal) / PI) + min(specB, vec3<f32>(2.0))) * ndlB * fireCol;
+                }
+              }
+            }
+
+            // Round 4: Short-Range Contact AO ray (tmax = 0.85m, fast 5u any-hit, temporally accumulated unblurred!)
+            if (bounce == 0u) {
+              let rAo = r2Sample(px, frameIdx, 9u);
+              let aoDir = sampleCosineHemisphere(shadeN, rAo);
+              if (dot(aoDir, geomN) > 0.01) {
+                var aq: ray_query;
+                rayQueryInitialize(&aq, scene, RayDesc(5u, 0xFFu, 0.012, 0.85, hitPos + geomN * 0.008, aoDir));
+                while (rayQueryProceed(&aq)) {}
+                if (rayQueryGetCommittedIntersection(&aq).kind != 0u) {
+                  rawContactAO = 0.0;
+                }
+              }
+            }
+
             // Importance-Sampled GGX Specular vs Cosine-Weighted Diffuse Indirect Bounce
             let rBounce = r2Sample(px, frameIdx, bounce * 2u + 1u);
             let Fv = fresnelSchlick(max(dot(shadeN, V), 0.0), f0);
@@ -507,11 +621,15 @@
 
             if (chooseSpec) {
               let rGgx = vec2<f32>(rBounce.x / max(specProb, 0.01), rBounce.y);
-              let Hvec = sampleGGX(shadeN, rough, rGgx);
+              let Hvec = sampleGGXVNDF(shadeN, V, rough, rGgx);
               let Ldir = reflect(rayDir, Hvec);
               if (dot(Ldir, geomN) > 0.01) {
                 rayDir = normalize(Ldir);
-                throughput *= mix(vec3<f32>(1.0), albedo, metal) * (Fv / max(specProb, 0.05));
+                let ndlSpec = max(dot(shadeN, rayDir), 0.001);
+                let a2 = max(rough * rough, 0.004);
+                let g1L = (2.0 * ndlSpec) / (ndlSpec + sqrt(a2 * a2 + (1.0 - a2 * a2) * ndlSpec * ndlSpec));
+                let Fh = fresnelSchlick(max(dot(Hvec, V), 0.0), f0);
+                throughput *= mix(vec3<f32>(1.0), albedo, metal) * (Fh * g1L / max(specProb, 0.05));
               } else {
                 rayDir = sampleCosineHemisphere(shadeN, rBounce);
                 if (bounce > 0u) { throughput *= albedo; }
@@ -526,7 +644,32 @@
           }
 
           if (isSky < 0.5 && !hitSky) {
-            indirectLight += throughput * vec3<f32>(0.07, 0.08, 0.11);
+            indirectLight += throughput * vec3<f32>(0.06, 0.07, 0.10);
+          }
+
+          // Round 7: Single-Scattering Volumetric Sun Shafts (Henyey-Greenstein g = 0.62, 3 jittered steps)
+          if (u.pad.y != 0u && isSky < 0.5) {
+            let maxMarch = min(primaryDepth, 16.0);
+            let stepLen = maxMarch / 3.0;
+            let rVol = r2Sample(px, frameIdx, 11u);
+            let camRayDir = normalize(primaryPos - u.camPos.xyz);
+            let cosTheta = dot(camRayDir, sunDir);
+            let g = 0.62;
+            let hg = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.05), 1.5));
+            var inScatter = 0.0;
+            for (var vs: u32 = 0u; vs < 3u; vs++) {
+              let tSample = (f32(vs) + rVol.x) * stepLen;
+              let pSample = u.camPos.xyz + camRayDir * tSample;
+              var vq: ray_query;
+              rayQueryInitialize(&vq, scene, RayDesc(5u, 0xFFu, 0.02, 60.0, pSample, sunDir));
+              while (rayQueryProceed(&vq)) {}
+              if (rayQueryGetCommittedIntersection(&vq).kind == 0u) {
+                inScatter += stepLen;
+              }
+            }
+            // Add subtle warm atmospheric god-ray shaft demodulated by albedo
+            let shaft = vec3<f32>(1.0, 0.90, 0.72) * (inScatter * 0.0055 * (0.35 + hg * 1.4));
+            indirectLight += shaft / max(primaryAlbedo, vec3<f32>(0.15));
           }
 
           let rawInd = min(indirectLight, vec3<f32>(4.0));
@@ -536,6 +679,7 @@
           let curL = luma(rawInd);
           var outIllum = rawInd;
           var outDir = rawDir;
+          var outAO = rawContactAO;
           var outMoments = vec2<f32>(curL, curL * curL);
           var histLen = 1.0;
 
@@ -553,6 +697,7 @@
 
                 var indSum = vec3<f32>(0.0);
                 var dirSum = vec3<f32>(0.0);
+                var aoSum = 0.0;
                 var momSum = vec2<f32>(0.0);
                 var hSum = 0.0;
                 var wSum = 0.0;
@@ -569,7 +714,9 @@
                       let by = select(1.0 - frac.y, frac.y, dy == 1);
                       let bw = bx * by;
                       indSum += textureLoad(prevHistIllumT, q, 0).rgb * bw;
-                      dirSum += textureLoad(prevDirectT, q, 0).rgb * bw;
+                      let pd4 = textureLoad(prevDirectT, q, 0);
+                      dirSum += pd4.rgb * bw;
+                      aoSum += pd4.a * bw;
                       let pm = textureLoad(prevMomentsT, q, 0);
                       momSum += pm.xy * bw;
                       hSum += pm.z * bw;
@@ -581,18 +728,24 @@
                 if (wSum > 0.05) {
                   let prevInd = indSum / wSum;
                   let prevDir = dirSum / wSum;
+                  let prevAO  = aoSum / wSum;
                   let prevMom = momSum / wSum;
                   let prevH = hSum / wSum;
 
-                  // Falcor SVGF constants: gAlpha = 0.05 (moving), 1/h (static); gMomentsAlpha = 0.2
+                  // Round 5 (A-SVGF Adaptive Alpha — Schied et al. HPG 2018):
+                  // Detect rapid lighting change (flickering torches / moving sun) and adapt faster without ghosting!
+                  let relDiff = abs(curL - prevMom.x) / (max(prevMom.x, 0.15) + 0.15);
+                  let adaptBoost = clamp((relDiff - 0.6) * 0.25, 0.0, 0.35);
+
                   histLen = min(prevH + 1.0, select(256.0, 32.0, isMoving));
-                  let alpha = max(select(0.004, 0.05, isMoving), 1.0 / histLen);
+                  let alpha = max(select(0.004, 0.05, isMoving) + adaptBoost, 1.0 / histLen);
                   let alphaMom = max(0.2, 1.0 / histLen);
 
                   outIllum = mix(prevInd, rawInd, alpha);
                   outMoments = mix(prevMom, vec2<f32>(curL, curL * curL), alphaMom);
-                  let alphaDir = max(select(0.01, 0.16, isMoving), 1.0 / histLen);
+                  let alphaDir = max(select(0.015, 0.14, isMoving), 1.0 / histLen);
                   outDir = mix(prevDir, rawDir, alphaDir);
+                  outAO = mix(prevAO, rawContactAO, max(select(0.01, 0.08, isMoving), 1.0 / histLen));
                 }
               }
             }
@@ -602,7 +755,7 @@
           let ip = vec2<i32>(i32(gid.x), i32(gid.y));
           textureStore(reprojectOut, ip, vec4<f32>(outIllum, variance));
           textureStore(momentsOut, ip, vec4<f32>(outMoments, histLen, 0.0));
-          textureStore(directOut, ip, vec4<f32>(outDir, 1.0));
+          textureStore(directOut, ip, vec4<f32>(outDir, outAO));
           textureStore(curPosOut, ip, vec4<f32>(primaryPos, primaryDepth));
           textureStore(curNormOut, ip, vec4<f32>(primaryN, primaryRough));
           textureStore(albedoOut, ip, vec4<f32>(primaryAlbedo, isSky));
@@ -741,12 +894,16 @@
             return;
           }
 
-          let nC = textureLoad(normT, ipos, 0).xyz;
+          let nC4 = textureLoad(normT, ipos, 0);
+          let nC = nC4.xyz;
+          let roughC = nC4.w;
           let lC = luma(illumC.rgb);
           let varC = computeVarianceCenter(ipos, W, H);
 
           let step = i32(u.stepSize);
-          let phiL = u.phiColor * sqrt(max(0.0, 1e-10 + varC)) + 0.025;
+          // Roughness-aware phiL: preserve sharper glossy reflections on smooth marble/metal!
+          let roughScale = mix(0.45, 1.0, smoothstep(0.08, 0.55, roughC));
+          let phiL = u.phiColor * roughScale * sqrt(max(0.0, 1e-10 + varC)) + 0.02;
           let phiZ = max(zC * 0.02, 0.012) * u.stepSize;
           let phiN = mix(128.0, 24.0, clamp(zC / 20.0, 0.0, 1.0));
           let kw = array<f32, 3>(1.0, 2.0 / 3.0, 1.0 / 6.0);
@@ -833,7 +990,9 @@
         @fragment fn fs(inp: VSOut) -> @location(0) vec4<f32> {
           let aov = i32(u.aovView);
           let alb = textureSample(albedoT, samp, inp.uv);
-          let dirL = textureSample(directT, samp, inp.uv).rgb;
+          let dir4 = textureSample(directT, samp, inp.uv);
+          let dirL = dir4.rgb;
+          let contactAO = clamp(dir4.a, 0.0, 1.0);
           let denInd4 = textureSample(denIndT, samp, inp.uv);
           let rawInd = textureSample(rawIndT, samp, inp.uv).rgb;
 
@@ -854,8 +1013,23 @@
           }
 
           let showDen = (u.useDenoise > 0.5) && (inp.uv.x <= u.splitX);
-          let indL = select(rawInd, denInd4.rgb, showDen);
+          let indL = select(rawInd, denInd4.rgb * mix(0.45, 1.0, contactAO), showDen);
           var hdr = select(alb.rgb * (dirL + indL), alb.rgb, alb.a > 0.5) * u.exposure;
+          if (aov == 0) {
+            // Round 7: Subtle thresholded physical bloom around sunlit highlights & sky portal
+            let ts = vec2<f32>(1.0 / 960.0, 1.0 / 540.0) * 3.0;
+            var bloom = vec3<f32>(0.0);
+            let bo = array<vec2<f32>, 4>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0));
+            for (var bi: u32 = 0u; bi < 4u; bi++) {
+              let buv = inp.uv + bo[bi] * ts;
+              let ba = textureSample(albedoT, samp, buv);
+              let bd = textureSample(directT, samp, buv).rgb;
+              let biL = textureSample(denIndT, samp, buv).rgb;
+              let bh = select(ba.rgb * (bd + biL), ba.rgb, ba.a > 0.5) * u.exposure;
+              bloom += max(bh - vec3<f32>(1.4), vec3<f32>(0.0));
+            }
+            hdr += bloom * 0.035;
+          }
           if (aov == 1) { hdr = indL * u.exposure; }
           if (aov == 2) { hdr = dirL * u.exposure; }
 
@@ -1081,6 +1255,16 @@
       if (keys.has("KeyE")) { camPos[1] += spd; moved = true; }
       if (keys.has("KeyQ")) { camPos[1] -= spd; moved = true; }
 
+      if (cinematicEl.checked && !dragging) {
+        const ct = now * 0.00022;
+        camPos[0] = -7.8 + Math.sin(ct) * 3.4;
+        camPos[1] = 2.05 + Math.sin(ct * 1.7) * 0.45;
+        camPos[2] = Math.sin(ct * 0.8) * 1.15;
+        yaw = 1.57 + Math.cos(ct * 0.9) * 0.28;
+        pitch = 0.08 + Math.sin(ct * 1.3) * 0.12;
+        moved = true;
+      }
+
       const curCam = { pos: [...camPos], fwd: [fx, fy, fz], right: [rx, ry, rz], up: [ux, uy, uz] };
       if (!prevCam) prevCam = curCam;
 
@@ -1099,13 +1283,15 @@
         ...prevCam.fwd, 0,
         ...prevCam.right, 0,
         ...prevCam.up, 0,
-        sdx, sdy, sdz, 16.0,
+        sdx, sdy, sdz, 13.5,
         W, H, now * 0.001, 0.62,
       ], 0);
       ptI[40] = moved ? 1 : 0;
       ptI[41] = parseInt(bouncesEl.value, 10);
       ptI[42] = frameCounter++;
       ptI[43] = lightDirty ? 1 : 0;
+      ptI[44] = braziersEl.checked ? 1 : 0;
+      ptI[45] = volumetricEl.checked ? 1 : 0;
       lightDirty = false;
       device.queue.writeBuffer(ptUniformBuf, 0, ptU);
 
@@ -1161,8 +1347,12 @@
 
       frames++;
       if (now - lastFpsTime >= 500) {
-        const fps = Math.round((frames * 1000) / (now - lastFpsTime));
-        statsEl.textContent = `${W}×${H} • ${fps} FPS • ${scene.triCount.toLocaleString()} tris`;
+        const elapsed = now - lastFpsTime;
+        const fps = Math.round((frames * 1000) / elapsed);
+        const ms = (elapsed / frames).toFixed(1);
+        const raysPerPx = parseInt(bouncesEl.value, 10) * 2 + 1 + (volumetricEl.checked ? 3 : 0) + (braziersEl.checked ? 1 : 0);
+        const mrays = ((W * H * raysPerPx * fps) / 1e6).toFixed(0);
+        statsEl.textContent = `${W}×${H} • ${fps} FPS (${ms}ms) • ${mrays} Mrays/s • ${scene.triCount.toLocaleString()} tris`;
         frames = 0;
         lastFpsTime = now;
       }
