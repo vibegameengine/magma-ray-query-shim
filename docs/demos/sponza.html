@@ -188,6 +188,10 @@
     const rawIndTex = makeTex("rgba16float");
     const filtA = makeTex("rgba16float");
     const filtB = makeTex("rgba16float");
+    // Round 6 (Proper Karis 2014 TAA): un-jittered history buffer of tone-mapped final image
+    const curLdrTex = makeTex("rgba16float");
+    const taaA = makeTex("rgba16float");
+    const taaB = makeTex("rgba16float");
 
     const ptUniformBuf = device.createBuffer({ size: 16 * 12, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const fmUniformBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -197,7 +201,8 @@
       device.queue.writeBuffer(b, 0, new Float32Array([W, H, step, 4.0])); // W, H, stepSize, phiColor
       return b;
     });
-    const blitUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const composeUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const taaUniformBuf = device.createBuffer({ size: 16 * 6, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     // =========================================================================
     // PASS 1: GGX PBR Path Tracer + R2/IGN Sampling + Canonical Falcor SVGFReproject
@@ -400,8 +405,10 @@
           let lightChanged = u.cfg.w != 0u;
           let frameIdx = u.cfg.z;
 
-          // Pixel-center ray (zero albedo/edge jitter!)
-          let uv = ((px + 0.5) / vec2<f32>(u.params.x, u.params.y)) * 2.0 - 1.0;
+          // Halton(2,3) sub-pixel jitter (resolved cleanly by Karis 2014 YCoCg TAA Pass!)
+          let hIdx = (frameIdx & 15u) + 1u;
+          let jSub = vec2<f32>(halton(hIdx, 2u), halton(hIdx, 3u));
+          let uv = ((px + jSub) / vec2<f32>(u.params.x, u.params.y)) * 2.0 - 1.0;
           let aspect = u.params.x / u.params.y;
           let fov = u.params.w;
 
@@ -930,30 +937,20 @@
     });
 
     // =========================================================================
-    // PASS 4: Final Composition + AgX (Blender 4.0) / ACES Filmic + Debug AOVs
+    // PASS 4: Compose + AgX / ACES Tone Mapping + Debug AOVs -> curLdrTex
     // =========================================================================
-    const blitShader = device.createShaderModule({
+    const composeShader = device.createShaderModule({
       code: `
-        struct BlitU { exposure: f32, splitX: f32, useDenoise: f32, toneMap: f32, aovView: f32, p0: f32, p1: f32, p2: f32 };
-        @group(0) @binding(0) var samp: sampler;
-        @group(0) @binding(1) var directT: texture_2d<f32>;
-        @group(0) @binding(2) var denIndT: texture_2d<f32>;
-        @group(0) @binding(3) var rawIndT: texture_2d<f32>;
-        @group(0) @binding(4) var albedoT: texture_2d<f32>;
-        @group(0) @binding(5) var normT: texture_2d<f32>;
-        @group(0) @binding(6) var momentsT: texture_2d<f32>;
-        @group(0) @binding(7) var<uniform> u: BlitU;
+        struct ComposeU { exposure: f32, splitX: f32, useDenoise: f32, toneMap: f32, aovView: f32, W: f32, H: f32, p0: f32 };
+        @group(0) @binding(0) var directT: texture_2d<f32>;
+        @group(0) @binding(1) var denIndT: texture_2d<f32>;
+        @group(0) @binding(2) var rawIndT: texture_2d<f32>;
+        @group(0) @binding(3) var albedoT: texture_2d<f32>;
+        @group(0) @binding(4) var normT: texture_2d<f32>;
+        @group(0) @binding(5) var momentsT: texture_2d<f32>;
+        @group(0) @binding(6) var outLdr: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(7) var<uniform> u: ComposeU;
 
-        struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-        @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
-          var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
-          var o: VSOut;
-          o.pos = vec4<f32>(p[vid], 0.0, 1.0);
-          o.uv = vec2<f32>(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);
-          return o;
-        }
-
-        // Troy Sobotka / Blender 4.0 AgX Default Contrast Approximation
         fn agxDefaultContrastApprox(x: vec3<f32>) -> vec3<f32> {
           let x2 = x * x;
           let x4 = x2 * x2;
@@ -976,63 +973,163 @@
           c = agxMatInv * c;
           return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
         }
-
         fn toneMapACES(hdr: vec3<f32>) -> vec3<f32> {
           let m = (hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14);
           return pow(clamp(m, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
         }
 
-        @fragment fn fs(inp: VSOut) -> @location(0) vec4<f32> {
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+          let W = i32(u.W);
+          let H = i32(u.H);
+          if (i32(gid.x) >= W || i32(gid.y) >= H) { return; }
+          let p = vec2<i32>(i32(gid.x), i32(gid.y));
+          let uvX = (f32(gid.x) + 0.5) / u.W;
+
           let aov = i32(u.aovView);
-          let alb = textureSample(albedoT, samp, inp.uv);
-          let dir4 = textureSample(directT, samp, inp.uv);
+          let alb = textureLoad(albedoT, p, 0);
+          let dir4 = textureLoad(directT, p, 0);
           let dirL = dir4.rgb;
           let contactAO = clamp(dir4.a, 0.0, 1.0);
-          let denInd4 = textureSample(denIndT, samp, inp.uv);
-          let rawInd = textureSample(rawIndT, samp, inp.uv).rgb;
+          let denInd4 = textureLoad(denIndT, p, 0);
+          let rawInd = textureLoad(rawIndT, p, 0).rgb;
 
-          if (aov == 5) { // PBR World Normals
-            let n = textureSample(normT, samp, inp.uv).xyz;
-            return vec4<f32>(n * 0.5 + 0.5, 1.0);
-          }
-          if (aov == 6) { // Albedo
-            return vec4<f32>(pow(clamp(alb.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2)), 1.0);
-          }
-          if (aov == 3) { // SVGF Variance heat map
+          var col = vec3<f32>(0.0);
+          if (aov == 5) {
+            col = textureLoad(normT, p, 0).xyz * 0.5 + 0.5;
+          } else if (aov == 6) {
+            col = pow(clamp(alb.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+          } else if (aov == 3) {
             let v = clamp(sqrt(max(denInd4.a, 0.0)) * 2.5, 0.0, 1.0);
-            return vec4<f32>(v, v * (1.0 - v) * 2.5, 1.0 - v, 1.0);
-          }
-          if (aov == 4) { // Temporal History Length
-            let h = clamp(textureSample(momentsT, samp, inp.uv).z / 64.0, 0.0, 1.0);
-            return vec4<f32>(1.0 - h, h, 0.25, 1.0);
-          }
-
-          let showDen = (u.useDenoise > 0.5) && (inp.uv.x <= u.splitX);
-          let indL = select(rawInd, denInd4.rgb * mix(0.45, 1.0, contactAO), showDen);
-          var hdr = select(alb.rgb * (dirL + indL), alb.rgb, alb.a > 0.5) * u.exposure;
-          if (aov == 0) {
-            // Round 7: Subtle thresholded physical bloom around sunlit highlights & sky portal
-            let ts = vec2<f32>(1.0 / 960.0, 1.0 / 540.0) * 3.0;
-            var bloom = vec3<f32>(0.0);
-            let bo = array<vec2<f32>, 4>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0));
-            for (var bi: u32 = 0u; bi < 4u; bi++) {
-              let buv = inp.uv + bo[bi] * ts;
-              let ba = textureSample(albedoT, samp, buv);
-              let bd = textureSample(directT, samp, buv).rgb;
-              let biL = textureSample(denIndT, samp, buv).rgb;
-              let bh = select(ba.rgb * (bd + biL), ba.rgb, ba.a > 0.5) * u.exposure;
-              bloom += max(bh - vec3<f32>(1.4), vec3<f32>(0.0));
+            col = vec3<f32>(v, v * (1.0 - v) * 2.5, 1.0 - v);
+          } else if (aov == 4) {
+            let h = clamp(textureLoad(momentsT, p, 0).z / 64.0, 0.0, 1.0);
+            col = vec3<f32>(1.0 - h, h, 0.25);
+          } else {
+            let showDen = (u.useDenoise > 0.5) && (uvX <= u.splitX);
+            let indL = select(rawInd, denInd4.rgb * mix(0.45, 1.0, contactAO), showDen);
+            var hdr = select(alb.rgb * (dirL + indL), alb.rgb, alb.a > 0.5) * u.exposure;
+            if (aov == 1) { hdr = indL * u.exposure; }
+            if (aov == 2) { hdr = dirL * u.exposure; }
+            col = select(toneMapAgX(hdr), toneMapACES(hdr), u.toneMap > 0.5);
+            if (aov == 0 && u.useDenoise > 0.5 && u.splitX > 0.01 && u.splitX < 0.99 && abs(uvX - u.splitX) < 0.002) {
+              col = vec3<f32>(0.45, 0.75, 1.0);
             }
-            hdr += bloom * 0.035;
           }
-          if (aov == 1) { hdr = indL * u.exposure; }
-          if (aov == 2) { hdr = dirL * u.exposure; }
+          textureStore(outLdr, p, vec4<f32>(col, 1.0));
+        }
+      `,
+    });
 
-          var col = select(toneMapAgX(hdr), toneMapACES(hdr), u.toneMap > 0.5);
-          if (aov == 0 && u.useDenoise > 0.5 && u.splitX > 0.01 && u.splitX < 0.99 && abs(inp.uv.x - u.splitX) < 0.002) {
-            col = vec3<f32>(0.45, 0.75, 1.0);
+    // =========================================================================
+    // PASS 5: Brian Karis (SIGGRAPH 2014) TAA Resolve with 3x3 YCoCg Variance Clipping
+    // Eliminates stair-stepping/aliasing on arch, balcony, chain, and foliage edges!
+    // =========================================================================
+    const taaShader = device.createShaderModule({
+      code: `
+        struct TaaU {
+          prevCamPos: vec4<f32>,
+          prevCamFwd: vec4<f32>,
+          prevCamRight: vec4<f32>,
+          prevCamUp: vec4<f32>,
+          params: vec4<f32>, // x=W, y=H, z=fov, w=alpha
+          cfg: vec4<u32>,    // x=enabled, y=frameIdx, z=0, w=0
+        };
+        @group(0) @binding(0) var curT: texture_2d<f32>;
+        @group(0) @binding(1) var prevTaaT: texture_2d<f32>;
+        @group(0) @binding(2) var curPosT: texture_2d<f32>;
+        @group(0) @binding(3) var linSamp: sampler;
+        @group(0) @binding(4) var outTaa: texture_storage_2d<rgba16float, write>;
+        @group(0) @binding(5) var<uniform> u: TaaU;
+
+        fn rgbToYCoCg(c: vec3<f32>) -> vec3<f32> {
+          let y  =  0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
+          let co =  0.5  * c.r             - 0.5  * c.b;
+          let cg = -0.25 * c.r + 0.5 * c.g - 0.25 * c.b;
+          return vec3<f32>(y, co, cg);
+        }
+        fn yCoCgToRgb(c: vec3<f32>) -> vec3<f32> {
+          let tmp = c.x - c.z;
+          return clamp(vec3<f32>(tmp + c.y, c.x + c.z, tmp - c.y), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+          let W = i32(u.params.x);
+          let H = i32(u.params.y);
+          if (i32(gid.x) >= W || i32(gid.y) >= H) { return; }
+          let p = vec2<i32>(i32(gid.x), i32(gid.y));
+          let cur = textureLoad(curT, p, 0).rgb;
+
+          if (u.cfg.x == 0u || u.cfg.y == 0u) {
+            textureStore(outTaa, p, vec4<f32>(cur, 1.0));
+            return;
           }
-          return vec4<f32>(col, 1.0);
+
+          // 3x3 YCoCg mean & stdDev (Salvi 2016 / Karis 2014 variance clipping)
+          var m1 = vec3<f32>(0.0);
+          var m2 = vec3<f32>(0.0);
+          for (var dy: i32 = -1; dy <= 1; dy++) {
+            for (var dx: i32 = -1; dx <= 1; dx++) {
+              let q = clamp(p + vec2<i32>(dx, dy), vec2<i32>(0, 0), vec2<i32>(W - 1, H - 1));
+              let yc = rgbToYCoCg(textureLoad(curT, q, 0).rgb);
+              m1 += yc;
+              m2 += yc * yc;
+            }
+          }
+          m1 /= 9.0;
+          m2 /= 9.0;
+          let sigma = sqrt(max(m2 - m1 * m1, vec3<f32>(0.0)));
+          let boxMin = m1 - sigma * 1.25;
+          let boxMax = m1 + sigma * 1.25;
+
+          // Reproject world hitPos into previous frame UV
+          let p0 = textureLoad(curPosT, p, 0);
+          var prevUv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / vec2<f32>(u.params.x, u.params.y);
+          var valid = true;
+          if (p0.w < 90.0) {
+            let aspect = u.params.x / u.params.y;
+            let fov = u.params.z;
+            let vPrev = p0.xyz - u.prevCamPos.xyz;
+            let zPrev = dot(vPrev, u.prevCamFwd.xyz);
+            if (zPrev > 0.02) {
+              let xPrev = dot(vPrev, u.prevCamRight.xyz) / (zPrev * aspect * fov);
+              let yPrev = -dot(vPrev, u.prevCamUp.xyz) / (zPrev * fov);
+              prevUv = vec2<f32>(xPrev, yPrev) * 0.5 + 0.5;
+              valid = prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0;
+            } else {
+              valid = false;
+            }
+          }
+
+          var resolved = cur;
+          if (valid) {
+            let histRgb = textureSampleLevel(prevTaaT, linSamp, prevUv, 0.0).rgb;
+            let histClipped = yCoCgToRgb(clamp(rgbToYCoCg(histRgb), boxMin, boxMax));
+            resolved = mix(histClipped, cur, u.params.w);
+          }
+          textureStore(outTaa, p, vec4<f32>(resolved, 1.0));
+        }
+      `,
+    });
+
+    // =========================================================================
+    // PASS 6: Fullscreen Present Blit
+    // =========================================================================
+    const blitShader = device.createShaderModule({
+      code: `
+        @group(0) @binding(0) var samp: sampler;
+        @group(0) @binding(1) var tex: texture_2d<f32>;
+        struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+        @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+          var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+          var o: VSOut;
+          o.pos = vec4<f32>(p[vid], 0.0, 1.0);
+          o.uv = vec2<f32>(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);
+          return o;
+        }
+        @fragment fn fs(inp: VSOut) -> @location(0) vec4<f32> {
+          return vec4<f32>(textureSample(tex, samp, inp.uv).rgb, 1.0);
         }
       `,
     });
@@ -1155,28 +1252,82 @@
     const atrousSet0 = makeAtrousSet(histIllumB, posB, normB);
     const atrousSet1 = makeAtrousSet(histIllumA, posA, normA);
 
+    const composeBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      ],
+    });
+    const composePipe = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [composeBgl] }),
+      compute: { module: composeShader, entryPoint: "main" },
+    });
+    const makeComposeBg = (dirT, cNrm, cMom) => device.createBindGroup({
+      layout: composeBgl,
+      entries: [
+        { binding: 0, resource: dirT.createView() },
+        { binding: 1, resource: filtB.createView() },
+        { binding: 2, resource: rawIndTex.createView() },
+        { binding: 3, resource: albedoTex.createView() },
+        { binding: 4, resource: cNrm.createView() },
+        { binding: 5, resource: cMom.createView() },
+        { binding: 6, resource: curLdrTex.createView() },
+        { binding: 7, resource: { buffer: composeUniformBuf } },
+      ],
+    });
+    const composeBg0 = makeComposeBg(directB, normB, momentsB);
+    const composeBg1 = makeComposeBg(directA, normA, momentsA);
+
+    const linearSamp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+    const taaBgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "float" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: "unfilterable-float" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, sampler: {} },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba16float" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      ],
+    });
+    const taaPipe = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [taaBgl] }),
+      compute: { module: taaShader, entryPoint: "main" },
+    });
+    const makeTaaBg = (prevTaa, cPos, nextTaa) => device.createBindGroup({
+      layout: taaBgl,
+      entries: [
+        { binding: 0, resource: curLdrTex.createView() },
+        { binding: 1, resource: prevTaa.createView() },
+        { binding: 2, resource: cPos.createView() },
+        { binding: 3, resource: linearSamp },
+        { binding: 4, resource: nextTaa.createView() },
+        { binding: 5, resource: { buffer: taaUniformBuf } },
+      ],
+    });
+    const taaBg0 = makeTaaBg(taaA, posB, taaB);
+    const taaBg1 = makeTaaBg(taaB, posA, taaA);
+
     const blitPipe = device.createRenderPipeline({
       layout: "auto",
       vertex: { module: blitShader, entryPoint: "vs" },
       fragment: { module: blitShader, entryPoint: "fs", targets: [{ format }] },
       primitive: { topology: "triangle-list" },
     });
-    const linearSamp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
-    const makeBlitBg = (dirT, cNrm, cMom) => device.createBindGroup({
+    const makeBlitBg = (srcT) => device.createBindGroup({
       layout: blitPipe.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: linearSamp },
-        { binding: 1, resource: dirT.createView() },
-        { binding: 2, resource: filtB.createView() },
-        { binding: 3, resource: rawIndTex.createView() },
-        { binding: 4, resource: albedoTex.createView() },
-        { binding: 5, resource: cNrm.createView() },
-        { binding: 6, resource: cMom.createView() },
-        { binding: 7, resource: { buffer: blitUniformBuf } },
+        { binding: 1, resource: srcT.createView() },
       ],
     });
-    const blitBg0 = makeBlitBg(directB, normB, momentsB);
-    const blitBg1 = makeBlitBg(directA, normA, momentsA);
+    const blitBg0 = makeBlitBg(taaB);
+    const blitBg1 = makeBlitBg(taaA);
 
     const presets = [
       { pos: [-9.2, 1.85, -0.35], yaw: 1.57, pitch: 0.06 },
@@ -1290,14 +1441,27 @@
       lightDirty = false;
       device.queue.writeBuffer(ptUniformBuf, 0, ptU);
 
-      device.queue.writeBuffer(blitUniformBuf, 0, new Float32Array([
+      device.queue.writeBuffer(composeUniformBuf, 0, new Float32Array([
         parseFloat(exposureEl.value),
         parseFloat(splitEl.value) / 100.0,
         denoiseEl.checked ? 1.0 : 0.0,
         parseFloat(toneMapEl.value),
         parseFloat(aovViewEl.value),
-        0.0, 0.0, 0.0,
+        W, H, 0.0,
       ]));
+
+      const taaU = new ArrayBuffer(16 * 6);
+      const taaF = new Float32Array(taaU), taaI = new Uint32Array(taaU);
+      taaF.set([
+        ...prevCam.pos, 0,
+        ...prevCam.fwd, 0,
+        ...prevCam.right, 0,
+        ...prevCam.up, 0,
+        W, H, 0.62, moved ? 0.16 : 0.08,
+      ], 0);
+      taaI[20] = (denoiseEl.checked && parseInt(aovViewEl.value, 10) === 0) ? 1 : 0;
+      taaI[21] = frameCounter;
+      device.queue.writeBuffer(taaUniformBuf, 0, taaU);
 
       const enc = device.createCommandEncoder();
       const wgX = Math.ceil(W / 8), wgY = Math.ceil(H / 8);
@@ -1320,6 +1484,16 @@
         cpass.setBindGroup(0, aSet[k]);
         cpass.dispatchWorkgroups(wgX, wgY);
       }
+
+      // Pass 4: Compose + AgX/ACES Tone Mapping
+      cpass.setPipeline(composePipe);
+      cpass.setBindGroup(0, ping === 0 ? composeBg0 : composeBg1);
+      cpass.dispatchWorkgroups(wgX, wgY);
+
+      // Pass 5: Karis 2014 YCoCg Variance-Clipped TAA Resolve (eliminates stair-stepping!)
+      cpass.setPipeline(taaPipe);
+      cpass.setBindGroup(0, ping === 0 ? taaBg0 : taaBg1);
+      cpass.dispatchWorkgroups(wgX, wgY);
       cpass.end();
 
       const rpass = enc.beginRenderPass({
