@@ -213,7 +213,7 @@
       return b;
     });
     const composeUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const taaUniformBuf = device.createBuffer({ size: 16 * 7, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const taaUniformBuf = device.createBuffer({ size: 16 * 11, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const blitUniformBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     // =========================================================================
@@ -1043,6 +1043,10 @@
     const taaShader = device.createShaderModule({
       code: `
         struct TaaU {
+          curCamPos: vec4<f32>,
+          curCamFwd: vec4<f32>,
+          curCamRight: vec4<f32>,
+          curCamUp: vec4<f32>,
           prevCamPos: vec4<f32>,
           prevCamFwd: vec4<f32>,
           prevCamRight: vec4<f32>,
@@ -1172,24 +1176,34 @@
           m2 /= 9.0;
           let sigma = sqrt(max(m2 - m1 * m1, vec3<f32>(0.0)));
           let isMoving = u.cfg.z != 0u;
-          let gamma = select(1.45, 1.0, isMoving);
+          let gamma = select(1.45, 0.85, isMoving);
           let boxMin = m1 - sigma * gamma;
           let boxMax = m1 + sigma * gamma;
 
           var valid = true;
           var histRgb = cur;
+          var speedPx = 0.0;
           if (!isMoving) {
-            // Static camera: exact 1:1 pixel tap at 1920x1080 -> ZERO resampling blur!
             histRgb = textureLoad(prevTaaT, op, 0).rgb;
           } else if (bestPos.w < 90.0) {
             let aspect = u.sizes.x / u.sizes.y;
             let fov = u.params.x;
+            let vCur = bestPos.xyz - u.curCamPos.xyz;
+            let zCur = dot(vCur, u.curCamFwd.xyz);
             let vPrev = bestPos.xyz - u.prevCamPos.xyz;
             let zPrev = dot(vPrev, u.prevCamFwd.xyz);
-            if (zPrev > 0.02) {
-              let xPrev = dot(vPrev, u.prevCamRight.xyz) / (zPrev * aspect * fov);
-              let yPrev = -dot(vPrev, u.prevCamUp.xyz) / (zPrev * fov);
-              let prevUv = vec2<f32>(xPrev, yPrev) * 0.5 + 0.5;
+            if (zCur > 0.02 && zPrev > 0.02) {
+              let curBestUv = vec2<f32>(
+                dot(vCur, u.curCamRight.xyz) / (zCur * aspect * fov),
+                -dot(vCur, u.curCamUp.xyz) / (zCur * fov)
+              ) * 0.5 + 0.5;
+              let prevBestUv = vec2<f32>(
+                dot(vPrev, u.prevCamRight.xyz) / (zPrev * aspect * fov),
+                -dot(vPrev, u.prevCamUp.xyz) / (zPrev * fov)
+              ) * 0.5 + 0.5;
+              let velocity = curBestUv - prevBestUv;
+              speedPx = length(velocity * u.sizes.zw);
+              let prevUv = outUv - velocity;
               if (prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0) {
                 histRgb = sampleCatmullRom(prevTaaT, linSamp, prevUv, u.sizes.zw);
               } else {
@@ -1205,9 +1219,10 @@
           var resolved = cur;
           if (valid) {
             let histClipped = yCoCgToRgb(clipToAABB(rgbToYCoCg(histRgb), boxMin, boxMax));
-            // Sub-pixel coverage weighting: update strongly ONLY when this frame's Halton ray lands near this 1080p pixel!
             let hitWeight = exp(-3.5 * minDist2);
-            let alpha = clamp(u.params.y * mix(0.15, 1.4, hitWeight), 0.015, 0.42);
+            let staticAlpha = clamp(u.params.y * mix(0.15, 1.4, hitWeight), 0.015, 0.35);
+            let motionAlpha = mix(0.24, 0.55, clamp(speedPx / 16.0, 0.0, 1.0));
+            let alpha = select(staticAlpha, motionAlpha, isMoving);
             resolved = mix(histClipped, cur, alpha);
           }
           textureStore(outTaa, op, vec4<f32>(resolved, 1.0));
@@ -1586,19 +1601,23 @@
       ]));
 
       const taaEnabled = (denoiseEl.checked && parseInt(aovViewEl.value, 10) === 0) ? 1 : 0;
-      const taaU = new ArrayBuffer(16 * 7);
+      const taaU = new ArrayBuffer(16 * 11);
       const taaF = new Float32Array(taaU), taaI = new Uint32Array(taaU);
       taaF.set([
+        ...curCam.pos, 0,
+        ...curCam.fwd, 0,
+        ...curCam.right, 0,
+        ...curCam.up, 0,
         ...prevCam.pos, 0,
         ...prevCam.fwd, 0,
         ...prevCam.right, 0,
         ...prevCam.up, 0,
         W, H, outW, outH,
-        0.62, moved ? 0.22 : 0.12, jx, jy,
+        0.62, moved ? 0.24 : 0.12, jx, jy,
       ], 0);
-      taaI[24] = taaEnabled;
-      taaI[25] = curFrame;
-      taaI[26] = moved ? 1 : 0;
+      taaI[40] = taaEnabled;
+      taaI[41] = curFrame;
+      taaI[42] = moved ? 1 : 0;
       device.queue.writeBuffer(taaUniformBuf, 0, taaU);
 
       device.queue.writeBuffer(blitUniformBuf, 0, new Float32Array([
