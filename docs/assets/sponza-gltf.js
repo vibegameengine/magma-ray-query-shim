@@ -31,18 +31,31 @@
     return out;
   }
 
+  async function fetchWithRetry(url, attempts = 4) {
+    let lastErr;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        const resp = await fetch(url);
+        if (resp.ok) return resp;
+        lastErr = new Error(`HTTP ${resp.status} for ${url}`);
+      } catch (err) {
+        lastErr = err;
+      }
+      if (i + 1 < attempts) await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+    }
+    throw lastErr;
+  }
+
   async function uploadTexLayer(device, opts) {
     const { texArray, layer, size, uri, fallbackRgba } = opts;
     if (uri) {
       try {
-        const resp = await fetch(BASE_URL + uri);
-        if (resp.ok) {
-          const blob = await resp.blob();
-          const bmp = await createImageBitmap(blob, { resizeWidth: size, resizeHeight: size, resizeQuality: "medium" });
-          device.queue.copyExternalImageToTexture({ source: bmp }, { texture: texArray, origin: [0, 0, layer] }, [size, size]);
-          bmp.close();
-          return true;
-        }
+        const resp = await fetchWithRetry(BASE_URL + uri);
+        const blob = await resp.blob();
+        const bmp = await createImageBitmap(blob, { resizeWidth: size, resizeHeight: size, resizeQuality: "medium" });
+        device.queue.copyExternalImageToTexture({ source: bmp }, { texture: texArray, origin: [0, 0, layer] }, [size, size]);
+        bmp.close();
+        return true;
       } catch (err) {
         console.warn("Texture fallback:", uri, err);
       }
@@ -200,8 +213,7 @@
 
   async function load(device, onProgress) {
     if (onProgress) onProgress("Fetching Khronos Crytek Sponza glTF…");
-    const [gltfResp, binResp] = await Promise.all([fetch(BASE_URL + "Sponza.gltf"), fetch(BASE_URL + "Sponza.bin")]);
-    if (!gltfResp.ok || !binResp.ok) throw new Error(`Failed to fetch Sponza glTF (${gltfResp.status}/${binResp.status})`);
+    const [gltfResp, binResp] = await Promise.all([fetchWithRetry(BASE_URL + "Sponza.gltf"), fetchWithRetry(BASE_URL + "Sponza.bin")]);
     const [gltf, bin] = await Promise.all([gltfResp.json(), binResp.arrayBuffer()]);
 
     const geom = unpackGeometry(gltf, bin);
