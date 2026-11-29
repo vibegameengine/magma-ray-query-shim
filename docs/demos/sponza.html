@@ -75,6 +75,10 @@
       </div>
 
       <div class="ctrl-row">
+        <label class="toggle-label"><input type="checkbox" id="mirrors"> Mirror Spheres (RT Showcase)</label>
+      </div>
+
+      <div class="ctrl-row">
         <label class="toggle-label"><input type="checkbox" id="volumetric"> Volumetric Sun Shafts</label>
       </div>
 
@@ -125,7 +129,9 @@
     const aovViewEl = document.getElementById("aovView");
     const braziersEl = document.getElementById("braziers");
     const volumetricEl = document.getElementById("volumetric");
+    const mirrorsEl = document.getElementById("mirrors");
     const cinematicEl = document.getElementById("cinematic");
+    if (new URLSearchParams(location.search).get("mirrors") === "1") mirrorsEl.checked = true;
     const denoiseEl = document.getElementById("denoise");
     const splitEl = document.getElementById("split");
     const sharpnessEl = document.getElementById("sharpness");
@@ -392,6 +398,16 @@
           return true;
         }
 
+        fn intersectSphere(ro: vec3<f32>, rd: vec3<f32>, center: vec3<f32>, radius: f32) -> f32 {
+          let oc = ro - center;
+          let b = dot(oc, rd);
+          let c = dot(oc, oc) - radius * radius;
+          let h = b * b - c;
+          if (h < 0.0) { return -1.0; }
+          let t = -b - sqrt(h);
+          return select(-1.0, t, t > 0.003);
+        }
+
         // Round 6: Halton(2,3) low-discrepancy sub-pixel jitter (Brian Karis, SIGGRAPH 2014)
         fn halton(idx: u32, base: u32) -> f32 {
           var f = 1.0;
@@ -441,6 +457,8 @@
           var primaryCamDir = rayDir;
           var primarySpecWeight = 0.0;
           var reflHitDist = 0.0;
+          var hitMirrorSphere = false;
+          var mirrorTint = vec3<f32>(1.0);
           var isSky = 0.0;
           var hitSky = false;
           var rawContactAO = 1.0;
@@ -512,12 +530,49 @@
               break;
             }
 
+            if (bounce == 0u && u.pad.z != 0u) {
+              let sp0C = vec3<f32>(-2.8, 1.50, -0.55); let sp0R = 0.80;
+              let sp1C = vec3<f32>(-1.2, 1.25,  0.75); let sp1R = 0.58;
+              let t0 = intersectSphere(rayOrigin, rayDir, sp0C, sp0R);
+              let t1 = intersectSphere(rayOrigin, rayDir, sp1C, sp1R);
+              var sT = 1e9; var sC = sp0C; var sIsGold = false;
+              if (t0 > 0.0 && t0 < sT) { sT = t0; sC = sp0C; sIsGold = false; }
+              if (t1 > 0.0 && t1 < sT) { sT = t1; sC = sp1C; sIsGold = true; }
+              if (sT < 1e8 && (!gotHit || sT < totalT)) {
+                let sPos = rayOrigin + rayDir * sT;
+                let sN = normalize(sPos - sC);
+                let sAlbedo = select(vec3<f32>(0.96, 0.97, 0.99), vec3<f32>(0.98, 0.78, 0.30), sIsGold);
+                let sRough = select(0.0, 0.04, sIsGold);
+                primaryAlbedo = sAlbedo;
+                primaryPos = sPos;
+                primaryN = sN;
+                primaryRough = sRough;
+                primaryDepth = sT;
+                primarySpecWeight = 1.0;
+                hitMirrorSphere = true;
+                mirrorTint = sAlbedo;
+                var rDir = reflect(rayDir, sN);
+                if (sRough > 0.001) {
+                  let rG = r2Sample(px, frameIdx, 13u);
+                  let H = sampleGGXVNDF(sN, -rayDir, sRough, rG);
+                  let cand = reflect(rayDir, H);
+                  if (dot(cand, sN) > 0.01) { rDir = normalize(cand); }
+                }
+                rayOrigin = sPos + sN * 0.004;
+                rayDir = rDir;
+                continue;
+              }
+            }
+
             if (!gotHit) {
-              let sky = skyRadiance(rayDir, sunDir, bounce == 0u);
+              let sky = skyRadiance(rayDir, sunDir, bounce == 0u || hitMirrorSphere);
               if (bounce == 0u) {
                 primaryAlbedo = sky;
                 directLight = vec3<f32>(1.0);
                 isSky = 1.0;
+              } else if (hitMirrorSphere && bounce == 1u) {
+                directLight += sky;
+                reflHitDist = 40.0;
               } else {
                 indirectLight += throughput * sky;
               }
@@ -551,6 +606,18 @@
             let sRad = sqrt(rSun.y) * 0.022;
             let jitterSun = normalize(sunDir + (sunBasis[0] * cos(sAng) + sunBasis[1] * sin(sAng)) * sRad);
             let ndl = max(dot(shadeN, jitterSun), 0.0);
+            if (hitMirrorSphere && bounce == 1u) {
+              // Crisp mirror reflection of Sponza -> routed to unblurred directLight with clean shaded hemisphere fill (zero black dots!)
+              let skyFill = mix(vec3<f32>(0.08, 0.09, 0.12), vec3<f32>(0.18, 0.22, 0.30), clamp(shadeN.y * 0.5 + 0.5, 0.0, 1.0));
+              var reflCol = albedo * skyFill;
+              if (ndl > 0.0 && !traceSunShadow(hitPos + geomN * 0.008, jitterSun)) {
+                let specR = evalGGXDirect(shadeN, V, jitterSun, rough, f0);
+                reflCol += (albedo * ((1.0 - metal) / PI) + min(specR, vec3<f32>(2.0))) * ndl * sunCol;
+              }
+              directLight += reflCol;
+              reflHitDist = totalT;
+              break;
+            }
             if (ndl > 0.0) {
               if (!traceSunShadow(hitPos + geomN * 0.008, jitterSun)) {
                 if (bounce == 0u) {
@@ -708,7 +775,7 @@
           var outMoments = vec2<f32>(curL, curL * curL);
           var histLen = 1.0;
 
-          if (isSky < 0.5 && !lightChanged && frameIdx > 0u) {
+          if (isSky < 0.5 && !hitMirrorSphere && !lightChanged && frameIdx > 0u) {
             // Virtual reflection parallax reprojection for smooth/mirror surfaces (NVIDIA NRD style)
             let virtualPos = u.camPos.xyz + primaryCamDir * (primaryDepth + min(reflHitDist, 25.0));
             let reprojPos = mix(primaryPos, virtualPos, primarySpecWeight * select(0.0, 0.75, isMoving));
@@ -1017,12 +1084,13 @@
           let histLen = textureLoad(momentsT, p, 0).z;
           let showDen = (u.useDenoise > 0.5) && (uvX <= u.splitX);
 
-          // Cross-bilateral 3x3 direct-shadow & Contact-AO denoiser (demodulated -> zero albedo blur!)
+          // Cross-bilateral 3x3 direct-shadow & Contact-AO denoiser (skipped on delta mirrors where rough <= 0.06!)
           var dirL = dir4.rgb;
           var contactAO = clamp(dir4.a, 0.0, 1.0);
-          if (showDen && alb.a < 0.5) {
+          let nC4 = textureLoad(normT, p, 0);
+          if (showDen && alb.a < 0.5 && nC4.w > 0.06) {
             let zC = textureLoad(posT, p, 0).w;
-            let nC = textureLoad(normT, p, 0).xyz;
+            let nC = nC4.xyz;
             let phiZ = max(zC * 0.025, 0.015);
             let k = array<f32, 3>(1.0, 0.5, 0.25);
             var sumD = dir4 * 1.0;
@@ -1630,6 +1698,7 @@
       ptI[43] = lightDirty ? 1 : 0;
       ptI[44] = braziersEl.checked ? 1 : 0;
       ptI[45] = volumetricEl.checked ? 1 : 0;
+      ptI[46] = mirrorsEl.checked ? 1 : 0;
       lightDirty = false;
       device.queue.writeBuffer(ptUniformBuf, 0, ptU);
 
